@@ -1,3349 +1,2650 @@
-import itertools
-import json
+# -*- coding: utf-8 -*-
+"""
+Starzify — from-scratch replica of @Starzify_Bot (visible behaviour only)
+=========================================================================
+Single-file bot built with aiogram 3.x + SQLite (stdlib sqlite3).
+
+What this is:
+  * A clean-room re-implementation of everything a normal user can SEE in
+    @Starzify_Bot: forced-join gate, welcome text, the stretched (kashida)
+    reply keyboard, the coloured inline product menu, Stars / Premium /
+    crypto / gifts / reactions / boost shops, wallet top-up, account,
+    challenges (dice & bowling), referral system, support & order tracking,
+    plus a compact but functional admin panel.
+  * Supplier / payment backends are TODO stubs (see deliver_order() and the
+    "Payment Check" handler). Only visible behaviour is replicated.
+
+Coloured buttons (Bot API 9.x):
+  Telegram inline/reply buttons support `style`:
+      "success" -> green, "primary" -> blue/teal, "danger" -> red.
+  There is NO brown style in the Bot API. In the original bot the brown
+  buttons are the Back / secondary / cancel buttons, so in this replica:
+
+      COLOR_MAP = {
+          "green": "success",   # buy / confirm rows in the original
+          "blue":  "primary",   # teal/blue service rows in the original
+          "red":   "danger",    # destructive rows
+          "brown": None,        # back/secondary -> default (no style)
+      }
+
+  btn()/kbtn() below pass style= and icon_custom_emoji_id= when the
+  installed aiogram version supports them and silently fall back to plain
+  buttons on older aiogram versions.
+
+Custom (premium) emojis:
+  The original bot decorates many labels with Telegram custom emojis.
+  Their custom_emoji_id values CANNOT be extracted from Telegram Web, so
+  CUSTOM_EMOJI_IDS ships EMPTY (all None) and the labels keep their standard
+  emoji prefixes. To use the real premium emojis: open your own bot, send
+  yourself a message containing each premium emoji, read its
+  custom_emoji_id (e.g. via a debug handler printing message.entities),
+  paste the IDs into CUSTOM_EMOJI_IDS and the buttons will render them via
+  icon_custom_emoji_id automatically.
+"""
+
+import asyncio
 import logging
 import os
 import random
-import subprocess
-import sys
-import threading
+import sqlite3
 import time
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from datetime import datetime, time as dt_time
-from zoneinfo import ZoneInfo
+from contextlib import closing
 
-# نصب خودکار کتابخانه‌های مورد نیاز در صورت آپلود تکی فقط همین یک فایل (bot.py) روی Render
-def _ensure_single_file_dependencies() -> None:
-    required_pkgs = []
-    try:
-        import telegram  # noqa: F401
-        from telegram.ext import JobQueue  # noqa: F401
-    except Exception:
-        required_pkgs.append("python-telegram-bot[job-queue]>=21.0")
-    try:
-        import httpx  # noqa: F401
-    except Exception:
-        required_pkgs.append("httpx")
-    try:
-        import jdatetime  # noqa: F401
-    except Exception:
-        required_pkgs.append("jdatetime")
-    try:
-        import tzdata  # noqa: F401
-    except Exception:
-        required_pkgs.append("tzdata")
-
-    if required_pkgs:
-        try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *required_pkgs])
-        except Exception as e:
-            print(f"Auto-install warning: {e}")
-
-_ensure_single_file_dependencies()
-
-try:
-    import httpx
-    HAS_HTTPX = True
-except ImportError:
-    HAS_HTTPX = False
-    logging.warning("httpx یافت نشد. نصب کن: pip install httpx")
-
-try:
-    import jdatetime
-    HAS_JDATETIME = True
-except ImportError:
-    HAS_JDATETIME = False
-
-from telegram import (
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    Message,
     ReplyKeyboardMarkup,
-    Update,
-)
-from telegram.error import TelegramError
-from telegram.ext import (
-    Application,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
 )
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+# ---------------------------------------------------------------------------
+# Config (.env)
+# ---------------------------------------------------------------------------
 
-# ====================================================================
-#  وب‌سرور و سیگنال ضد خواب هر ۵ دقیقه (۳۰۰ ثانیه) مخصوص Render (تک‌فایلی)
-# ====================================================================
-_RENDER_START_TIME = datetime.now()
-_RENDER_PING_COUNT = 0
-
-class _RenderKeepAliveHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        global _RENDER_PING_COUNT
-        if self.path.startswith("/health"):
-            _RENDER_PING_COUNT += 1
-            uptime_sec = int((datetime.now() - _RENDER_START_TIME).total_seconds())
-            payload = json.dumps({
-                "status": "online",
-                "bot": "GiftIx_Shop_Bot",
-                "ping_count": _RENDER_PING_COUNT,
-                "uptime_seconds": uptime_sec,
-                "timestamp": datetime.now().isoformat(),
-            }).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-        else:
-            msg = "✅ GiftIx Shop Bot is running 24/7 on Render.".encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(msg)))
-            self.end_headers()
-            self.wfile.write(msg)
-
-    def log_message(self, format, *args):
+def _load_dotenv(path: str = ".env") -> None:
+    """Tiny .env loader (no external dependency)."""
+    if not os.path.exists(path):
         return
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
 
-def _run_render_http_server() -> None:
-    port = int(os.environ.get("PORT", 10000))
-    server = ThreadingHTTPServer(("0.0.0.0", port), _RenderKeepAliveHandler)
-    logging.info(f"🌐 وب‌سرور Keep-Alive روی پورت {port} فعال شد.")
-    server.serve_forever()
 
-def _render_5min_keep_alive_pinger() -> None:
-    """ارسال سیگنال قوی هر ۵ دقیقه (۳۰۰ ثانیه) به آدرس Render برای جلوگیری از خوابیدن سرویس"""
-    time.sleep(15)
-    port = int(os.environ.get("PORT", 10000))
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; GiftIxRenderKeepAlive/1.0)",
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        "Connection": "keep-alive",
-    }
-    while True:
-        try:
-            ext_url = os.environ.get("RENDER_EXTERNAL_URL")
-            if ext_url:
-                target = f"{ext_url.rstrip('/')}/health?ts={int(time.time())}"
-            else:
-                target = f"http://127.0.0.1:{port}/health?ts={int(time.time())}"
-            req = urllib.request.Request(target, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                logging.info(f"⚡ سیگنال ۵ دقیقه‌ای ضد خواب Render ارسال شد ({target}) | وضعیت: {resp.status}")
-        except Exception as e:
-            logging.warning(f"⚠️ خطا در ارسال سیگنال ضد خواب ۵ دقیقه‌ای: {e}")
-        time.sleep(300)  # دقیقاً هر ۵ دقیقه (۳۰۰ ثانیه)
+_load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-def start_render_keep_alive() -> None:
-    threading.Thread(target=_run_render_http_server, daemon=True).start()
-    threading.Thread(target=_render_5min_keep_alive_pinger, daemon=True).start()
-
-# ====================================================================
-#  مشخصات اصلی ربات و ادمین
-# ====================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9091578581:AAGwBdiCHrVl5a9QQONzYiawB-_Ocnr4p0s")
-ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "8248647747"))
+ADMIN_IDS = {
+    int(x) for x in os.environ.get("ADMIN_IDS", "8248647747").replace(";", ",").split(",")
+    if x.strip().lstrip("-").isdigit()
+}
+# Forced-join channels (also editable in the settings table / admin panel).
+REQUIRED_CHANNELS = [
+    c.strip() for c in os.environ.get(
+        "REQUIRED_CHANNELS", "@StarziFy,@StarziFyReport").split(",") if c.strip()
+]
+SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "@StarziFYHelp")
+DB_PATH = os.environ.get("DB_PATH", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "bot.db"))
 
-REQUIRED_CHANNEL = "GiftIx_1"            
-                                         
-REPORTS_CHANNEL = "GiftIx1_Reports"     
-                                         
-BOT_USERNAME = "GiftIx1bot"            
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("starzify-replica")
 
-try:
-    DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "giftix_data.json")
-except NameError:
-    DATA_FILE = os.path.join(os.path.expanduser("~"), "giftix_data.json")
-
-CARD_NUMBER = "00000000000"
-CARD_HOLDER = "name"
-
-TON_PRICE = 298225        
-MIN_TON = 0.1             
-
-PREMIUM_PRICES = {
-    "3": 1750000,
-    "6": 2841000,
-    "12": 4950000,
+# ---------------------------------------------------------------------------
+# Custom emoji IDs — EMPTY placeholders (see module docstring).
+# Paste real custom_emoji_id values here and buttons pick them up via
+# icon_custom_emoji_id. Labels keep their standard emoji prefix either way.
+# ---------------------------------------------------------------------------
+CUSTOM_EMOJI_IDS = {
+    "star": None,        # premium star used next to «خرید استارز»
+    "premium": None,     # premium diamond next to «خرید پرمیوم»
+    "crypto": None,      # coin next to «خرید ارز دیجیتال»
+    "gift": None,        # gift box next to «خرید گیفت»
+    "reaction": None,    # heart next to «خرید ری‌اکشن»
+    "boost": None,       # rocket next to «خرید بوست»
+    "wallet": None,      # wallet next to «افزایش موجودی»
+    "account": None,     # person next to «حساب کاربری»
+    "check": None,       # magnifier on «بررسی عضویت»
 }
 
-DAILY_LIMIT = 900000      
+# Colour mapping observed in the original bot (see module docstring).
+STYLE_SUCCESS = "success"   # green  — buy / confirm
+STYLE_PRIMARY = "primary"   # blue/teal — service rows
+STYLE_DANGER = "danger"     # red
+STYLE_DEFAULT = None        # brown in the original = back/secondary (no style)
 
-try:
-    TEHRAN_TZ = ZoneInfo("Asia/Tehran")  
-except Exception:
-    from datetime import timezone, timedelta
-    logging.warning(
-        "دیتابیس tzdata پیدا نشد؛ از افست ثابت +03:30 استفاده می‌شه. "
-        "برای دقت کامل (با احتساب تغییر ساعت رسمی احتمالی) نصب کن: pip install tzdata"
-    )
-    TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
-REFERRAL_COMMISSION_PERCENT = 5     
-REFERRAL_SIGNUP_BONUS = 1000        
-REFERRAL_POINTS_REQUIRED = 7        
-REFERRAL_REWARD_GIFTS = ["teddy", "heart"]  
+def btn(text, callback_data=None, *, style=None, emoji_key=None, url=None):
+    """InlineKeyboardButton with optional Bot API style + custom emoji icon.
 
-STARS_PRICE = 2847        
-STARS_MIN = 50            
-
-GIFT_STAR_PRICE = 3514    
-
-BASE_TON_PRICE    = 298225  
-BASE_STARS_PRICE  = 2637    
-BASE_PREMIUM_PRICES = {"3": 1577000, "6": 2560000, "12": 4460000}
-
-PROFIT_PERCENT = {
-    "ton":      10,   
-    "stars":     8,   
-    "gift":     21,   
-    "premium":  11,   
-}
-
-TON_PRICE_API_URL = "https://api.nobitex.ir/market/stats?srcCurrency=ton&dstCurrency=rls"
-
-def recalc_prices() -> None:
-    global STARS_PRICE, GIFT_STAR_PRICE, TON_PRICE
-    STARS_PRICE   = round(BASE_STARS_PRICE * (1 + PROFIT_PERCENT["stars"] / 100))
-    GIFT_STAR_PRICE = round(BASE_STARS_PRICE * (1 + PROFIT_PERCENT["gift"] / 100))
-    TON_PRICE     = round(BASE_TON_PRICE * (1 + PROFIT_PERCENT["ton"] / 100))
-    for plan, base in BASE_PREMIUM_PRICES.items():
-        PREMIUM_PRICES[plan] = round(base * (1 + PROFIT_PERCENT["premium"] / 100))
-    
-    for key, g in GIFTS.items():
-        g["price"] = round(g["stars"] * GIFT_STAR_PRICE)
-
-GIFTS = {
-    "teddy":        {"name": "تدی",          "emoji": "🧸",  "stars": 15},
-    "heart":        {"name": "قلب",          "emoji": "💗",  "stars": 15},
-    "rose":         {"name": "گل رز",        "emoji": "🌹",  "stars": 25},
-    "kado":         {"name": "کادو",         "emoji": "🎁",  "stars": 25},
-    "rocket":       {"name": "سفینه",        "emoji": "🚀",  "stars": 50},
-    "trophy":       {"name": "جام",          "emoji": "🏆",  "stars": 100},
-    "champagne":    {"name": "شامپاین",      "emoji": "🍾",  "stars": 50},
-    "flowers":      {"name": "گل",           "emoji": "💐",  "stars": 50},
-    "cake":         {"name": "کیک",          "emoji": "🎂",  "stars": 50},
-    "ring":         {"name": "حلقه",         "emoji": "💍",  "stars": 100},
-    "diamond":      {"name": "الماس",        "emoji": "💎",  "stars": 100},
-    "heart_val":    {"name": "قلب ولن",      "emoji": "💝",  "stars": 52},
-    "bear_val":     {"name": "خرس ولن",      "emoji": "🐻",  "stars": 52},
-    "bear_wday":    {"name": "خرس روز زن",   "emoji": "🧸",  "stars": 52},
-    "bear_april":   {"name": "خرس 1 اوریل",  "emoji": "🎪",  "stars": 52},
-    "bear_xmas":    {"name": "خرس کریسمسی",  "emoji": "🎅",  "stars": 52},
-    "bear_patrick": {"name": "خرس پاتریک",   "emoji": "🍀",  "stars": 52},
-}
-
-for _g in GIFTS.values():
-    _g["price"] = round(_g["stars"] * GIFT_STAR_PRICE)
-recalc_prices()
-
-USERS: dict = {}
-USER_NAMES: dict = {}               
-TOPUP_REQUESTS: dict = {}
-ORDERS: dict = {}           
-ADMIN_WAITING_REJECT: dict = {}     
-SUPPORT_TICKETS: dict = {}          
-ADMIN_WAITING_SUPPORT_REPLY: dict = {}  
-PENDING_REFERRALS: dict = {}        
-BOT_ENABLED = True          
-REFERRAL_POINTS_ENABLED = False     
-_counter = itertools.count(1)
-
-def get_user(uid: int) -> dict:
-    if uid not in USERS:
-        USERS[uid] = {
-            "balance": 0,
-            "discount_balance": 0,
-            "score": 0,
-            "referrals": 0,
-            "referrer_id": None,
-            "orders": [],
-            "daily_topup_used": 0,
-            "daily_topup_date": today_str(),
-        }
-    return USERS[uid]
-
-async def register_user_and_referral(uid: int, context: ContextTypes.DEFAULT_TYPE) -> None:
-    get_user(uid)
-    ref_id = PENDING_REFERRALS.pop(uid, None)
-    if ref_id and ref_id != uid and not USERS[uid].get("referrer_id"):
-        USERS[uid]["referrer_id"] = ref_id
-        referrer = get_user(ref_id)
-        referrer["referrals"] += 1
-        point_awarded = False
-        if REFERRAL_POINTS_ENABLED:
-            referrer["score"] += 1
-            point_awarded = True
-        invited_name = USER_NAMES.get(uid, "یک کاربر جدید")
+    Falls back to a plain button when the installed aiogram version does not
+    know the style/icon_custom_emoji_id fields yet.
+    """
+    kwargs = {"text": text}
+    if callback_data is not None:
+        kwargs["callback_data"] = callback_data
+    if url is not None:
+        kwargs["url"] = url
+    icon = CUSTOM_EMOJI_IDS.get(emoji_key) if emoji_key else None
+    if style or icon:
         try:
-            await context.bot.send_message(
-                ref_id,
-                referral_notification_text(
-                    invited_name,
-                    point_awarded,
-                    referrer["referrals"],
-                    referrer["discount_balance"],
-                    referrer["score"],
-                )
-            )
-        except Exception:
-            logging.exception("خطا در ارسال پیام اطلاع‌رسانی رفرال به معرف")
-        save_data()  
+            return InlineKeyboardButton(
+                **kwargs, style=style, icon_custom_emoji_id=icon)
+        except TypeError:
+            pass  # older aiogram: plain button below
+    return InlineKeyboardButton(**kwargs)
 
-def fmt(n: int) -> str:
-    return f"{n:,}"
 
-def today_str() -> str:
-    return datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d")
+def kbtn(text, *, style=None, emoji_key=None, request_contact=False):
+    """Reply-keyboard KeyboardButton with optional style + custom emoji icon."""
+    kwargs = {"text": text}
+    if request_contact:
+        kwargs["request_contact"] = True
+    icon = CUSTOM_EMOJI_IDS.get(emoji_key) if emoji_key else None
+    if style or icon:
+        try:
+            return KeyboardButton(
+                **kwargs, style=style, icon_custom_emoji_id=icon)
+        except TypeError:
+            pass
+    return KeyboardButton(**kwargs)
 
-def get_daily_remaining(uid: int) -> int:
-    u = get_user(uid)
-    if u.get("daily_topup_date") != today_str():
-        u["daily_topup_date"] = today_str()
-        u["daily_topup_used"] = 0
-    return max(DAILY_LIMIT - u["daily_topup_used"], 0)
 
-def use_daily_limit(uid: int, amount: int) -> None:
-    get_daily_remaining(uid)  
-    USERS[uid]["daily_topup_used"] += amount
+def ikb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-def refund_daily_limit(uid: int, amount: int) -> None:
-    u = get_user(uid)
-    if u.get("daily_topup_date") == today_str():
-        u["daily_topup_used"] = max(u["daily_topup_used"] - amount, 0)
 
-def apply_referral_commission(buyer_id: int, price: int) -> None:
-    if price <= 0:
-        return
-    buyer = get_user(buyer_id)
-    referrer_id = buyer.get("referrer_id")
-    if not referrer_id:
-        return
-    commission = round(price * REFERRAL_COMMISSION_PERCENT / 100)
-    if commission <= 0:
-        return
-    referrer = get_user(referrer_id)
-    referrer["discount_balance"] += commission
-
-def compute_final_price(order: dict, user_id: int) -> int:
-    price = order.get("price", 0)
-    if order.get("discount_applied"):
-        disc_balance = get_user(user_id)["discount_balance"]
-        return max(price - min(disc_balance, price), 0)
-    return price
-
-def consume_discount_if_applied(order: dict, user_id: int) -> None:
-    if order.get("discount_applied"):
-        price = order.get("price", 0)
-        u = get_user(user_id)
-        used = min(u["discount_balance"], price)
-        u["discount_balance"] -= used
-
-def new_id() -> str:
-    return str(random.randint(1000000, 9999999))
-
-def new_req_id() -> str:
-    return str(next(_counter))
-
-def save_data() -> None:
-    data = {
-        "users": {str(k): v for k, v in USERS.items()},
-        "user_names": {str(k): v for k, v in USER_NAMES.items()},
-        "orders": ORDERS,
-        "topup_requests": TOPUP_REQUESTS,
-        "pending_referrals": {str(k): v for k, v in PENDING_REFERRALS.items()},
-        "support_tickets": SUPPORT_TICKETS,
-        "bot_enabled": BOT_ENABLED,
-        "referral_points_enabled": REFERRAL_POINTS_ENABLED,
-        "stars_price": STARS_PRICE,
-        "ton_price": TON_PRICE,
-        "premium_prices": PREMIUM_PRICES,
-        "gifts_prices": {k: v["price"] for k, v in GIFTS.items()},
-        "daily_limit": DAILY_LIMIT,
-        "profit_percent": PROFIT_PERCENT,
-        "base_ton_price": BASE_TON_PRICE,
-        "base_stars_price": BASE_STARS_PRICE,
-        "base_premium_prices": BASE_PREMIUM_PRICES,
-    }
+def fmt(n) -> str:
+    """1234567 -> '1,234,567' (the original formats Toman with commas)."""
     try:
-        tmp = DATA_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, DATA_FILE)
-    except Exception:
-        logging.exception("خطا در ذخیره داده‌ها")
+        n = float(n)
+    except (TypeError, ValueError):
+        return str(n)
+    if n == int(n):
+        return f"{int(n):,}"
+    return f"{n:,.2f}".rstrip("0").rstrip(".")
 
-def load_data() -> None:
-    global BOT_ENABLED, REFERRAL_POINTS_ENABLED, STARS_PRICE, TON_PRICE, DAILY_LIMIT
-    global BASE_TON_PRICE, BASE_STARS_PRICE
-    if not os.path.exists(DATA_FILE):
-        logging.info("فایل داده یافت نشد؛ با تنظیمات پیش‌فرض شروع می‌شه.")
-        return
-    try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
 
-        for k, v in data.get("users", {}).items():
-            USERS[int(k)] = v
+# ---------------------------------------------------------------------------
+# Database (SQLite)
+# ---------------------------------------------------------------------------
 
-        for k, v in data.get("user_names", {}).items():
-            USER_NAMES[int(k)] = v
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
-        ORDERS.update(data.get("orders", {}))
-        TOPUP_REQUESTS.update(data.get("topup_requests", {}))
-        SUPPORT_TICKETS.update(data.get("support_tickets", {}))
 
-        for k, v in data.get("pending_referrals", {}).items():
-            PENDING_REFERRALS[int(k)] = v
+DEFAULT_SETTINGS = {
+    # Prices were captured during exploration (2026-11-06) and FLOAT with the
+    # market — every one of them is editable in /admin -> «تنظیمات قیمت‌ها».
+    "price_per_star": "4523.24",        # 50 stars = 226,162 Toman at capture
+    "premium_3": "3648604",             # Premium 3 months  (Toman)
+    "premium_6": "4865731",             # Premium 6 months  (Toman)
+    "premium_12": "8821610",            # Premium 12 months (Toman)
+    "ton_wallet_activation": "35864",   # fixed price of 0.1 TON wallet activation
+    "ton_personal_price": "329354",     # Toman per 1 TON (personal wallet), min 0.1
+    "ton_balance_price": "332348",      # Toman per 1 TON (TON balance), min 1
+    "trx_price": "95279",               # Toman per 1 TRX, min 1.5 (+1 TRX fee)
+    "dogs_price": "9",                  # Toman per 1 DOGS, min 5000
+    "usdt_price": "298870",             # Toman per 1 USDT, min 1
+    "wallet_address": "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "wallet_memo": "000000",
+    "required_channels": ",".join(REQUIRED_CHANNELS),
+    "gate_enabled": "1",
+}
 
-        BOT_ENABLED = data.get("bot_enabled", True)
-        REFERRAL_POINTS_ENABLED = data.get("referral_points_enabled", False)
-        STARS_PRICE = data.get("stars_price", STARS_PRICE)
-        TON_PRICE = data.get("ton_price", TON_PRICE)
-        PREMIUM_PRICES.update(data.get("premium_prices", {}))
-        DAILY_LIMIT = data.get("daily_limit", DAILY_LIMIT)
-        PROFIT_PERCENT.update(data.get("profit_percent", {}))
-        BASE_TON_PRICE = data.get("base_ton_price", BASE_TON_PRICE)
-        BASE_STARS_PRICE = data.get("base_stars_price", BASE_STARS_PRICE)
-        BASE_PREMIUM_PRICES.update(data.get("base_premium_prices", {}))
-        recalc_prices()  
 
-        for key, price in data.get("gifts_prices", {}).items():
-            if key in GIFTS:
-                GIFTS[key]["price"] = price
-
-        logging.info(
-            f"داده‌ها بارگذاری شد: {len(USERS)} کاربر، {len(ORDERS)} سفارش"
+def init_db() -> None:
+    with closing(db()) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users(
+                id INTEGER PRIMARY KEY,
+                name TEXT DEFAULT '',
+                username TEXT DEFAULT '',
+                phone TEXT DEFAULT '',
+                card_number TEXT DEFAULT '',
+                card_status TEXT DEFAULT '',
+                balance INTEGER DEFAULT 0,
+                discount_balance INTEGER DEFAULT 0,
+                points INTEGER DEFAULT 0,
+                ref_by INTEGER DEFAULT 0,
+                ref_count INTEGER DEFAULT 0,
+                ref_earnings INTEGER DEFAULT 0,
+                total_ref_earned INTEGER DEFAULT 0,
+                verified INTEGER DEFAULT 0,
+                dice_last TEXT DEFAULT '',
+                bowling_last TEXT DEFAULT '',
+                joined_at INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS orders(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                kind TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                qty REAL DEFAULT 0,
+                recipient TEXT DEFAULT '',
+                total INTEGER DEFAULT 0,
+                paid_from TEXT DEFAULT '',
+                status TEXT DEFAULT 'pending',
+                tracking_code TEXT UNIQUE,
+                extra TEXT DEFAULT '',
+                created_at INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS discount_codes(
+                code TEXT PRIMARY KEY,
+                percent INTEGER NOT NULL,
+                active INTEGER DEFAULT 1,
+                owner_id INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS user_discount_codes(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                percent INTEGER NOT NULL,
+                created_at INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS settings(
+                key TEXT PRIMARY KEY,
+                value TEXT DEFAULT ''
+            );
+            """
         )
-    except Exception:
-        logging.exception("خطا در بارگذاری داده‌ها — با تنظیمات پیش‌فرض شروع می‌شه")
+        for key, value in DEFAULT_SETTINGS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
+                (key, value))
+        # Seed discount code observed in the original bot.
+        conn.execute(
+            "INSERT OR IGNORE INTO discount_codes(code,percent,active,owner_id)"
+            " VALUES('WelcomeCode',5,1,0)")
+        conn.commit()
 
-async def is_member(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+
+def get_setting(key: str) -> str:
+    with closing(db()) as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else DEFAULT_SETTINGS.get(key, "")
+
+
+def set_setting(key: str, value: str) -> None:
+    with closing(db()) as conn:
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value))
+        conn.commit()
+
+
+def price(key: str) -> float:
     try:
-        member = await context.bot.get_chat_member(f"@{REQUIRED_CHANNEL}", user_id)
-        return member.status in ("member", "administrator", "creator")
-    except TelegramError as e:
-        logging.warning(
-            f"⚠️ is_member failed (ربات احتمالا ادمین @{REQUIRED_CHANNEL} نیست): {e}"
-        )
-        
-        return True
+        return float(get_setting(key))
+    except ValueError:
+        return 0.0
 
-def persian_now_str() -> str:
-    if HAS_JDATETIME:
-        now = jdatetime.datetime.now()
-    else:
-        now = datetime.now()
-    return now.strftime("%Y-%m-%d     %H:%M:%S")
+
+def required_channels() -> list:
+    raw = get_setting("required_channels") or ",".join(REQUIRED_CHANNELS)
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def ensure_user(user_id: int, name: str = "", username: str = "",
+                ref_by: int = 0) -> sqlite3.Row:
+    with closing(db()) as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO users(id,name,username,ref_by,joined_at)"
+                " VALUES(?,?,?,?,?)",
+                (user_id, name, username or "", ref_by, int(time.time())))
+            if ref_by and ref_by != user_id:
+                conn.execute(
+                    "UPDATE users SET ref_count=ref_count+1 WHERE id=?",
+                    (ref_by,))
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        else:
+            conn.execute(
+                "UPDATE users SET name=?, username=? WHERE id=?",
+                (name, username or "", user_id))
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    return row
+
+
+def get_user(user_id: int) -> sqlite3.Row | None:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+
+
+def update_user(user_id: int, **fields) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with closing(db()) as conn:
+        conn.execute(f"UPDATE users SET {cols} WHERE id=?",
+                     (*fields.values(), user_id))
+        conn.commit()
+
+
+def add_balance(user_id: int, amount: int, column: str = "balance") -> None:
+    assert column in ("balance", "discount_balance", "ref_earnings",
+                      "total_ref_earned", "points")
+    with closing(db()) as conn:
+        conn.execute(
+            f"UPDATE users SET {column}={column}+? WHERE id=?",
+            (amount, user_id))
+        conn.commit()
+
+
+def new_tracking_code() -> str:
+    while True:
+        code = "STF-" + "".join(random.choices("0123456789", k=8))
+        with closing(db()) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM orders WHERE tracking_code=?",
+                (code,)).fetchone()
+        if not exists:
+            return code
+
+
+def create_order(user_id: int, kind: str, title: str, qty: float,
+                 recipient: str, total: int, paid_from: str,
+                 extra: str = "") -> str:
+    code = new_tracking_code()
+    with closing(db()) as conn:
+        conn.execute(
+            "INSERT INTO orders(user_id,kind,title,qty,recipient,total,"
+            "paid_from,status,tracking_code,extra,created_at)"
+            " VALUES(?,?,?,?,?,?,?, 'pending', ?, ?, ?)",
+            (user_id, kind, title, qty, recipient, total, paid_from, code,
+             extra, int(time.time())))
+        conn.commit()
+    return code
+
+
+def set_order_status(code: str, status: str) -> None:
+    with closing(db()) as conn:
+        conn.execute(
+            "UPDATE orders SET status=? WHERE tracking_code=?",
+            (status, code))
+        conn.commit()
+
+
+def referral_percent(ref_count: int) -> int:
+    """Referral commission levels (see §14): 5% / 6% / 8%."""
+    if ref_count >= 30:
+        return 8
+    if ref_count >= 10:
+        return 6
+    return 5
+
+
+def referral_level_name(ref_count: int) -> str:
+    if ref_count >= 30:
+        return "طلایی 🥇"
+    if ref_count >= 10:
+        return "نقره‌ای 🥈"
+    return "برنزی 🥉"
+
+
+# ---------------------------------------------------------------------------
+# FSM states
+# ---------------------------------------------------------------------------
+
+class Shop(StatesGroup):
+    stars_qty = State()
+    premium_recipient = State()
+    recipient = State()          # generic recipient step (stars/premium/gift)
+    crypto_qty = State()
+    gift_qty = State()
+    gift_comment = State()
+    reaction_qty = State()
+    reaction_link = State()
+    discount_code = State()
+
+
+class TopUp(StatesGroup):
+    rial_amount = State()
+    crypto_amount = State()
+    crypto_currency = State()
+
+
+class Account(StatesGroup):
+    card_number = State()
+    track_code = State()
+
+
+class Referral(StatesGroup):
+    withdraw_amount = State()
+    code_name = State()
+    code_percent = State()
+
+
+class Admin(StatesGroup):
+    setting_value = State()
+    discount_add = State()
+    broadcast_text = State()
+    broadcast_confirm = State()
+    user_adjust_id = State()
+    user_adjust_amount = State()
+
+
+router = Router()
+BOT_USERNAME = ""  # filled in main() via get_me()
+
+
+# ---------------------------------------------------------------------------
+# Texts (verbatim from the exploration report where quoted there)
+# ---------------------------------------------------------------------------
 
 WELCOME_TEXT = (
-    "🌟 ب ربات فروشگاه GiftIx خوش آمدید !\n\n"
-    "✨با ما بهترین خدمات تلگرام را با کمترین قیمت و بالاترین سرعت دریافت کنید\n\n"
-    "🎁 خدمات بات GiftIx\n\n"
-    "• ⭐️استارز تلگرام\n"
-    "• 💎پرمیوم تلگرام\n"
-    "• 🎁گیفت‌های استارزی و NFT\n"
-    "• ⚡️فروش ارز تون ( GRAM )\n\n"
-    "🚀 برای شروع ، یکی از گزینه‌های منو پایین را انتخاب کنید ☝️"
+    "🌟 به استارزیفای ، مرجع اصلی خرید استارز ، تون و پرمیوم تلگرام خوش آمدید! 🌟\n"
+    "با بهترین قیمت و تحویل سریع 🚀 خدمات موردنیاز خود را با خیال راحت تهیه کنید.\n"
+    "\n"
+    "🛍️ خدمات ما:\n"
+    "⭐️ استارز تلگرام\n"
+    "🌟 پرمیوم تلگرام\n"
+    "💎 خرید ارز تون ( GRAM)\n"
+    "🪙 خرید ارز ترون ( TRX)\n"
+    "🪙 شارژ تون بالانس\n"
+    "🎁 گیفتهای استارزی\n"
+    "⚡️ بوست تلگرام\n"
+    "\n"
+    "⭐️ برای شروع ، یکی از گزینههای منو را انتخاب کنید 👇"
 )
 
-PRODUCT_TEXT = (
-    "🛒 محصول مورد نظر خودتو انتخاب کن !\n\n"
-    "🚀 تمامی سفارشات با بالاترین سرعت و همراه با پشتیبانی کامل انجام می‌شن "
-    "تا تجربه‌ای مطمئن و بی‌دغدغه داشته باشی !\n\n"
-    "🫶 از لیست زیر ، گزینه مورد نظرت رو انتخاب کن :"
+GATE_TEXT = (
+    "⚠️ برای استفاده از ربات، باید در کانالهای زیر عضو شوید:\n"
+    "\n"
+    "📢 @StarziFy\n"
+    "📣 @StarziFyReport"
+)
+GATE_SUCCESS_POPUP = "✅ عضویت شما با موفقیت تأیید شد!"
+GATE_FAIL_POPUP = "❌ هنوز در همه کانال‌ها عضو نشده‌اید!\nلطفاً ابتدا عضو شوید و دوباره تلاش کنید."
+
+CANCEL_TEXT = "🚫 عملیات لغو شد.\n\nاز منوی اصلی می‌توانید دوباره شروع کنید 👇"
+
+STARS_INTRO = (
+    "🌟 وقت درخشیدن با استارز تلگرامه!\n"
+    "\n"
+    "💫 کاربردهای استارز:\n"
+    "✨ فعالسازی ریاکشنهای استارز در چتها\n"
+    "🪙 خرید یا تمدید اکانت پرمیوم تلگرام\n"
+    "💸 پرداخت هزینه تبلیغات تلگرام و تبلیغ کانال یا ربات خود\n"
+    "🛍 استفاده در خریدهای درونبرنامهای و مینیاپها\n"
+    "\n"
+    "🚀 سفارشهای استارز در کمتر از ۲ دقیقه انجام میشن ، با پشتیبانی کامل و لحظهای!\n"
+    "\n"
+    "📊 حداقل خرید: 50 استارز\n"
+    "🔢 لطفاً تعداد استارز مورد نظر خود را ارسال کنید:"
 )
 
-PREMIUM_TEXT = (
-    "🟪 Telegram Premium\n\n"
-    "⭐️ سطح فوق جدیدی از امکانات تلگرام را تجربه کنید.\n\n"
-    "✅فعال شدن تیک آبی \n"
-    "💎 دسترسی به قابلیت‌های اختصاصی پریمیوم\n"
-    "📂 افزایش محدودیت‌های آپلود\n"
-    "⚡️ سرعت بیشتر در دانلود و استفاده از تلگرام\n"
-    "👨\u200d🎨 استیکرها، ایموجی‌ها و قابلیت‌های ویژه\n"
-    "📈 ابزارهای حرفه‌ای برای مدیریت بهتر\n\n"
-    "🛡 فعال‌سازی رسمی، \n"
-    "امن و بدون نیاز به دسترسی به اکانت\n\n"
-    "🚀 انجام سفارش در کوتاه‌ترین زمان ممکن\n\n"
-    "✍️ کدام گزینه را انتخاب می‌کنید؟"
+PREMIUM_INTRO = (
+    "🪙 خرید پرمیوم تلگرام 🌟\n"
+    "\n"
+    "با پرمیوم تلگرام از تمامی ویژگیهای پیشرفته و تجربهای حرفهای در تلگرام لذت ببرید!\n"
+    "\n"
+    "💫 مزایای پرمیوم:\n"
+    "• 🚨 آپلود فایل تا 2GB\n"
+    "• 🎨 استیکرهای انیمیشنی و پکهای اختصاصی\n"
+    "• 🔍 جستجوی پیشرفته در چتها و کانالها\n"
+    "• 📊 آمار دقیق پیامها و کانالها\n"
+    "• 🎯 ویژگیهای کاربردی دیگر برای مدیریت بهتر\n"
+    "\n"
+    "🪙 پرمیوم تلگرام بهصورت کاملاً قانونی ، بدون نیاز به ورود به اکانت و فقط با یوزرنیم شما ، با بالاترین سرعت فعال میشود 😉\n"
+    "\n"
+    "کدام پلن را انتخاب میکنید؟"
 )
 
-ASK_USERNAME_TEXT = (
-    "📎 یوزرنیم اکانت مورد نظر \n\n"
-    "✅اگر قصد خرید برای اکانت خودتان را دارید ، روی دکمه «برای خودم» کلیک کنید.\n\n"
-    "✅اگر قصد خرید برای شخص دیگری را دارید یوزرنیم تلگرام او را با علامت @ ارسال کنید\n\n"
-    "نمونه:\n"
-    "✅@Eli_as13\n"
-    "😭 Eli_as13"
+RECIPIENT_TEXT = (
+    "🔗 انتخاب اکانت دریافتکننده\n"
+    "\n"
+    "✅ اگر قصد خرید برای اکانت خودتان را دارید ، روی دکمه «برای خودم» کلیک کنید.\n"
+    "✅ اگر قصد خرید برای شخص دیگری را دارید ، یوزرنیم ( آیدی) تلگرام او را بدون علامت @ ارسال کنید.\n"
+    "\n"
+    "✅ Pedarfarsi\n"
+    "❌ @Pedarfarsi"
 )
 
-CANCELLED_TEXT = (
-    "👎 سفارش شما لغو شد\n\n"
-    "برای خرید مجدد، از منوی اصلی گزینه ' خـریـد مـحـصـول🛒' را انتخاب کنید."
+REACTION_INTRO = (
+    "⭐️ وقتشه پستهات با ریاکشن استارزی بدرخشن!\n"
+    "\n"
+    "💫 ریاکشن استارزی چیه ؟\n"
+    "ما به تعداد دلخواهت روی پست موردنظرت ریاکشن ⭐️ ثبت میکنیم — سریع ، امن و خفن.\n"
+    "\n"
+    "⭐️ کاربردها:\n"
+    "✨ افزایش جذابیت و اعتبار پستها\n"
+    "🚀 جلب توجه بیشتر مخاطبها\n"
+    "🔥 کمک به دیدهشدن و وایرال شدن محتوا\n"
+    "\n"
+    "🪙 ثبت سفارش در کمترین زمان ممکن ، همراه با پشتیبانی کامل و لحظهای!\n"
+    "\n"
+    "📊 حداقل خرید: 5 استارز\n"
+    "⚡️ لطفاً تعداد ریاکشن استارزی موردنظر خود را ارسال کنید 👇"
+)
+REACTION_LINK_TEXT = (
+    "🔗 ارسال لینک پست\n"
+    "\n"
+    "لطفاً لینک پستی که میخواهید ریاکشنهای استارزی روی آن ثبت شود را ارسال کنید 👇\n"
+    "\n"
+    "⚠️ قبل از ارسال لینک ، موارد زیر را بررسی کنید:\n"
+    "✅ کانال شما باید عمومی (Public) باشد.\n"
+    "✅ قابلیت دریافت ریاکشن ⭐️ روی پست موردنظر فعال باشد.\n"
+    "\n"
+    "📎 نمونه لینک صحیح: https://t.me/yourchannel/123"
 )
 
-TON_BUY_TEXT = (
-    "💰 خرید ارز تون (GRAM)\n\n"
-    "✨ ارز تون را با بهترین قیمت و تحویل مستقیم به کیف پول خود دریافت کنید.\n\n"
-    "💎 انتقال مستقیم به ولت \n"
-    "⚡️ انجام سریع سفارش\n"
-    "🔒 تراکنش امن و قابل‌اعتماد\n"
-    "🙏 پشتیبانی کامل در تمامی مراحل\n\n"
-    f"📊 قیمت هر TON:  {fmt(TON_PRICE)} تومان\n"
-    f"📌 حداقل سفارش: {MIN_TON} TON\n\n"
-    "☝️ مقدار TON موردنیاز خود را وارد کنید.\n\n"
-    "💡 مثال: 0.5 یا 2.5"
+BOOST_DISABLED_TEXT = "بوست فعلاً غیرفعال است."
+
+TOPUP_TEXT = (
+    "💰 افـزایـش مـوجـودی حساب شما\n"
+    "\n"
+    "شما میتوانید موجودی خود را به سه روش امن و سریع افزایش دهید:\n"
+    "💳 پرداخت درگاهی – شارژ آنی موجودی از طریق درگاه پرداخت امن بانکی.\n"
+    "💳 پرداخت ریالی – پس از واریز ، موجودی شما به سرعت با تایید پشتیبانی شارژ میشود.\n"
+    "💰 پرداخت با ارز دیجیتال – پرداختها به صورت آنی و لحظهای انجام میشوند و موجودی شما بلافاصله شارژ میشود.\n"
+    "\n"
+    "🎥 آموزش افزایش موجودی: https://t.me/StarziFYHelp/3\n"
+    "اگر با نحوه شارژ کیف پول آشنایی ندارید ، روی «آموزش افزایش موجودی» کلیک کنید و ویدیوی آموزشی را مشاهده نمایید.\n"
+    "\n"
+    "🚀 فرآیند افزایش موجودی ساده ، سریع و امن است و پس از پرداخت میتوانید به راحتی از تمامی خدمات ربات استفاده کنید ✔️"
+)
+GATEWAY_MAINTENANCE_TEXT = (
+    "⚠️ درگاهی در حال بهروزرسانی میباشد. لطفاً از روشهای دیگر استفاده کنید."
+)
+VERIFICATION_REQUIRED_TEXT = (
+    "🔐 برای افزایش موجودی ریالی، ابتدا باید احراز هویت انجام دهید:\n"
+    "\n"
+    "📱 ۱- شماره موبایل خود را از بخش «حساب کاربری» تایید کنید.\n"
+    "💳 ۲- یک کارت بانکی به نام خودتان ثبت کنید.\n"
+    "\n"
+    "✅ بعد از تایید کارت توسط پشتیبانی، امکان پرداخت ریالی فعال می‌شود."
 )
 
-TON_WALLET_TEXT = (
-    "💼 آدرس ولت تون ( TON )\n\n"
-    "⚠️ نکات مهم قبل از ارسال آدرس :\n\n"
-    "• آدرس باید مخصوص شبکه TON باشد.\n"
-    "• آدرس را کامل و بدون فاصله یا تغییر ارسال نمایید.\n"
-    "• مسئولیت صحت آدرس واردشده بر عهده کاربر است.\n\n"
-    "📎 نمونه فرمت آدرس ولت تون :\n"
-    "UQ….................…xY\n"
-    "یا\n"
-    "EQ….................…9K\n\n"
-    "🔓 لطفاً آدرس ولت تون ( TON ) خود را ارسال کنید :"
+SUPPORT_TEXT = (
+    "🎧 پشتیبانی استارزیفای 🎧\n"
+    "\n"
+    "💬 پشتیبانی آنلاین: @StarziFYHelp\n"
+    "📢 آیدی پشتیبانی دوم: @Starzify_Sup\n"
+    "👥 گروه گفتگو: @StarziFy_Chat\n"
+    "\n"
+    "⏰ پشتیبانی ۲۴ ساعته، حتی در روزهای تعطیل\n"
+    "📌 برای پیگیری سفارش، کد رهگیری را برای پشتیبانی ارسال کنید."
 )
-
-TON_MEMO_QUESTION_TEXT = (
-    "💼 آدرس ولت ثبت شد!\n\n"
-    "💬 یک سوال مهم:\n\n"
-    "بعضی ولت‌های TON برای دریافت درستِ ارز، نیاز به کامنت (ممو) دارن "
-    "تا واریز به همون ولت بره و گم نشه!\n\n"
-    "🌟 ولت شما کامنت/ممو داره؟\n"
-    "• اگه داره، روی «بله، کامنت دارم» بزن و متن کامنت رو بفرست\n"
-    "• اگه نداره یا مطمئن نیستی، روی «رد کردن» بزن"
-)
-
-TON_MEMO_INPUT_TEXT = (
-    "💬 ارسال کامنت/ممو ولت\n\n"
-    "لطفاً متن کامنت (ممو) ولت تون رو همینجا بفرستید "
-    "تا دقیقاً همون برای واریز استفاده بشه."
-)
-
-WALLET_INCREASE_TEXT = (
-    "💰 افـزایـش مـوجـودی حساب شما\n\n"
-    "شما می‌توانید موجودی خود را به دو روش امن و سریع افزایش دهید :\n\n"
-    "💳 پرداخت تومانی – پس از واریز ، موجودی شما به سرعت با تایید پشتیبانی شارژ میشود.\n\n"
-    "🚀 فرآیند افزایش موجودی ساده ، سریع و امن است و پس از پرداخت می‌توانید "
-    "به راحتی از تمامی خدمات ربات استفاده کنید ✔️"
-)
-
-RECEIPT_PROMPT_TEXT = "💳 رسید خود را در قالب عکس ارسال کنید"
-
-RECEIPT_SENT_TEXT = (
-    "✅ درخواست افزایش موجودی شما با موفقیت ارسال شد\n\n"
-    "پس از تایید نهایی توسط ادمین، موجودی حساب شما به مبلغی که تعیین کرده اید شارژ میشود"
-)
-
-STARS_BUY_TEXT = (
-    "🌟 خرید استارز تلگرام\n\n"
-    "🚀 تحویل آنی، پشتیبانی لحظه‌ای و ثبت سفارش بدون تأخیر\n\n"
-    "✨ مناسب برای:\n"
-    "💎  خرید تلگرام پریمیوم \n"
-    "⭐️ ری‌اکشن‌های استارزی\n"
-    "📣 تبلیغات تلگرامی\n"
-    "🛍 مینی‌اپ‌ها \n"
-    "🎁خرید گیفت\n\n"
-    f"📈 حداقل خرید:  {STARS_MIN} عدد\n\n"
-    "👇 تعداد استارز موردنیاز خود را وارد کنید:"
-)
-
-STARS_MIN_ERROR_TEXT = (
-    f"‼️ حداقل تعداد استارز برای خرید {STARS_MIN} عدد میباشد ..."
-)
-
-GIFT_LIST_TEXT = (
-    "💰 هدیه دادن گیفت ، تجربه‌ای خاص در تلگرام!\n\n"
-    "⭐️ با گیفت‌های استارزی می‌تونی دوستان، خانواده یا معشوقت رو شگفت‌زده کنی !\n\n"
-    "💫 مزایای گیفت‌های استارزی :\n\n"
-    "• 🎁 ارسال هدیه به دوستان و آشنایان برای سوپرایز کردن\n"
-    "• 👾 قابل نمایش روی پروفایل تلگرام\n\n"
-    "💱 لطفاً گیفت مورد نظر خود را از لیست زیر انتخاب کنید :"
-)
-
-GIFT_COMMENT_TYPE_TEXT = (
-    "💬 تنظیم کامنت گیفت\n\n"
-    "نوع کامنت را انتخاب کنید:"
-)
-
-GIFT_COMMENT_INPUT_TEXT = "کامنت خود را ارسال کنید:"
-
-PRODUCT_PLACEHOLDER = {
-    "product_gift_nft": "🖼 بخش گیفت NFT (در حال تکمیل...)",
-}
-
-MAIN_PLACEHOLDER = {}
-
-TRACK_TEXT = (
-    "📦 پیگیری سفارش\n\n\n"
-    "🔢 در صورتی که کد پیگیری محصول خود را دارید دکمه زیر را فشار دهید\n"
-    "‼️ برای اطلاع از وضعیت سفارش خود باید کد پیگیری داشته باشید"
-)
-
-TRACK_ASK_CODE_TEXT = "🔢 کد پیگیری سفارشتان را ارسال کنید 🔍"
-
-TRACK_NOT_FOUND_TEXT = (
-    "❌ کد پیگیری یافت نشد.\n\nلطفا کد پیگیری صحیح رو دوباره ارسال کن."
-)
-
-SUPPORT_USERNAME = "Eli_as13"  
-
-SUPPORT_TEXT = "لطفاً یکی از گزینه‌های زیر را انتخاب کنید تا با پشتیبانی ارتباط بگیرید 👇"
-
-SUPPORT_INDIRECT_TEXT = "💬 پیام خود را برای پشتیبانی ارسال کنید 📞"
-
-SUPPORT_SENT_CONFIRM_TEXT = (
-    "💬 پیام شما به پشتیبانی ارسال شد  و  در اسرع وقت به آن پاسخ داده خواهد شد✅"
-)
-
-TRUST_CHANNEL = "GiftIx_1"  
 
 TRUST_TEXT = (
-    "⭐ چرا می‌توانید با خیال راحت به ما اعتماد کنید؟\n\n"
-    "ما یک ساله در زمینه‌ی خرید و فروش استارز و پرمیوم فعالیت داریم و در این مدت "
-    "با صداقت، سرعت و پشتیبانی قوی تونستیم اعتماد صدها کاربر رو جلب کنیم ❤️\n\n"
-    "✅ دلایل اعتماد :\n"
-    "• 💳 پرداخت سریع، مطمئن و شفاف\n"
-    "• 🌟 بیش از 200 رضایت واقعی مشتری\n"
-    "• 📞 پشتیبانی فعال 24 ساعته، قبل و بعد از خرید\n"
-    "• 🧾 دارای نماد اعتبار و سابقه‌ی چندساله فعالیت بدون هیچ گزارش منفی\n\n"
-    f"📣 برای مشاهده‌ی نظرات و رضایت کاربران، می‌تونید در کانال @{TRUST_CHANNEL} ما\n"
-    "هشتگ زیر رو جست‌وجو کنید ☝️\n\n"
-    "☝️ #رضایت_GiftIx\n"
-    "اعتماد شما باعث افتخار ماست 💙"
+    "🛡 اعتماد و نمادهای استارزیفای\n"
+    "\n"
+    "📢 کانال اصلی و اطلاع‌رسانی: @StarziFy\n"
+    "📣 کانال گزارش سفارش‌ها و رسیدها: @StarziFyReport\n"
+    "👥 گروه گفتگوی کاربران: @StarziFy_Chat\n"
+    "🎧 پشتیبانی: @StarziFYHelp\n"
+    "\n"
+    "✅ همه سفارش‌ها به صورت خودکار و آنی تحویل داده می‌شوند و در صورت بروز"
+    " مشکل، مبلغ به کیف پول شما بازگردانده می‌شود."
 )
 
-JOIN_TEXT = (
-    "برای استفاده از ربات، باید در کانال‌های زیر عضو شوید\n\n"
-    f"@{REQUIRED_CHANNEL}"
+TRACK_INTRO_TEXT = (
+    "✍️ پیگیری سفارش\n"
+    "\n"
+    "🔢 لطفاً کد پیگیری سفارش خود را وارد کنید:"
 )
+TRACK_NOT_FOUND = "❌ سفارش با کد پیگیری {code} یافت نشد!"
 
-JOIN_CONFIRMED_TEXT = "✅ عضویتت تایید شد، حالا میتونی از ربات استفاده کنی."
 
-BOT_OFF_TEXT = (
-    "🔴 ربات در حال حاضر خاموش است.\n\n"
-    "به زودی دوباره روشن خواهد شد، لطفا کمی صبر کنید 🙏"
-)
-
-ADMIN_BROADCAST_ASK_TEXT = "📢 متن پیامی که می‌خوای برای تمام کاربران ربات ارسال بشه رو بفرست:"
-
-ADMIN_VIEW_USERS_EMPTY_TEXT = "👥 هنوز هیچ کاربری ربات رو استارت نکرده."
-
-ADMIN_PRICE_MENU_TEXT = "💰 تنظیم قیمت محصولات\n\nمحصول مورد نظر برای تغییر قیمت رو انتخاب کن:"
-
-ADMIN_PREMIUM_PLAN_SELECT_TEXT = "✏️ قیمت کدوم پلن پرمیوم رو می‌خوای تغییر بدی؟"
-
-ADMIN_GIFT_PRICE_LIST_TEXT = "🎀 گیفت مورد نظر برای مشاهده/تغییر قیمت رو انتخاب کن:"
-
-def confirm_username_text(username: str) -> str:
-    return f"{username}\n\n✅ آیا یوزرنیم بالا را تایید می‌کنید؟"
-
-def premium_invoice_text(plan, price, username, disc, final) -> str:
+def insufficient_text(need: int, have: int) -> str:
+    """Insufficient-balance error, in the original bot's format."""
     return (
-        "⏰ فاکتور خرید پرمیوم\n\n"
-        f"💫 نوع پلن: {plan} ماهه\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💰 مبلغ فاکتور:  {fmt(price)} تومان\n"
-        f"🎁 کل موجودی تخفیف:  {fmt(disc)} تومان\n\n"
-        f"💡 حداکثر تخفیف قابل اعمال:  {fmt(min(disc, price))} تومان\n\n"
-        f"💳 مبلغ نهایی:  {fmt(final)} تومان\n\n"
-        "🍾 در صورتی که جزئیات بالا مورد تأیید شماست \n\n"
-        "روی دکمه «تأیید ✅» کلیک کنید."
+        "❌ موجودی کیف پول شما کافی نیست!\n"
+        "\n"
+        f"💵 مبلغ مورد نیاز: {fmt(need)} تومان\n"
+        f"👛 موجودی شما: {fmt(have)} تومان\n"
+        f"📉 کسری موجودی: {fmt(max(0, need - have))} تومان\n"
+        "\n"
+        "💰 از بخش «افزایش موجودی» کیف پول خود را شارژ کنید."
     )
 
-def premium_success_text(plan, username, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت ثبت شد!\n\n"
-        f"💫 پلن: {plan} ماهه\n"
-        f"📎 یوزر: {username}\n"
-        f"💰 مبلغ پرداخت‌شده: {fmt(price)} تومان\n\n"
-        f"🔑 کد پیگیری سفارش : {order_id}\n\n"
-        "⏳ سفارش شما در حال پردازش است و به‌زودی وضعیت آن از طریق ربات اطلاع‌رسانی خواهد شد.\n\n"
-        "🙏 از اعتماد شما سپاسگزاریم."
+
+# ---------------------------------------------------------------------------
+# Keyboards
+# ---------------------------------------------------------------------------
+# Main REPLY keyboard: exact stretched (kashida ـ) labels, row layout as
+# observed — green row = success, blue rows = primary, red row = danger.
+
+LBL_SHOP = "🛒 خـریـد مـحـصـول"
+LBL_TOPUP = "➕ افـزایـش مـوجـودی"
+LBL_ACCOUNT = "💳 حـسـاب کـاربـری"
+LBL_REFERRAL = "👥 زیـر مـجـمـوعه گیـری"
+LBL_SUPPORT = "📞 پـشتـیـبـانـی"
+LBL_TRACK = "📋 پـیـگیـری سـفـارش"
+LBL_TRUST = "🤔 چـطـوری مـیتوانـم بـه شـمـا اعـتـماد کـنـم"
+
+MAIN_MENU_LABELS = {
+    LBL_SHOP, LBL_TOPUP, LBL_ACCOUNT, LBL_REFERRAL,
+    LBL_SUPPORT, LBL_TRACK, LBL_TRUST,
+}
+
+
+def main_reply_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [kbtn(LBL_SHOP, style=STYLE_SUCCESS, emoji_key="star")],
+            [kbtn(LBL_TOPUP, style=STYLE_PRIMARY, emoji_key="wallet"),
+             kbtn(LBL_ACCOUNT, style=STYLE_PRIMARY, emoji_key="account")],
+            [kbtn(LBL_REFERRAL, style=STYLE_DANGER)],
+            [kbtn(LBL_SUPPORT, style=STYLE_PRIMARY),
+             kbtn(LBL_TRACK, style=STYLE_PRIMARY)],
+            [kbtn(LBL_TRUST, style=STYLE_DANGER)],
+        ],
+        resize_keyboard=True,
     )
 
-def premium_done_text(plan, username, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت انجام شد 🎉\n\n"
-        "☝️اطلاعات سفارش:\n\n"
-        "ℹ️ نوع خدمات: پرمیوم تلگرام\n"
-        f"💫 پلن: {plan} ماهه\n"
-        f"📎 یوزر: {username}\n"
-        f"💳 مبلغ نهایی پرداخت شده:  {fmt(price)} تومان\n"
-        f"🔓 کد پیگیری سفارش: {order_id}\n\n"
-        "😊 از اعتماد و انتخاب شما سپاسگزاریم."
-    )
 
-def admin_premium_text(user, plan, username, price, order_id) -> str:
-    uname = f"@{user.username}" if user.username else "---"
-    return (
-        "🛒 سفارش جدید - پرمیوم تلگرام\n\n"
-        f"👤 کاربر: {user.full_name} ({uname})\n"
-        f"🆔 آیدی عددی: {user.id}\n"
-        f"💫 پلن: {plan} ماهه\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💰 مبلغ پرداخت‌شده: {fmt(price)} تومان\n"
-        f"🔢 کد پیگیری: {order_id}"
-    )
+def gate_kb() -> InlineKeyboardMarkup:
+    # As observed in the original: a single green check button; the channel
+    # usernames in the gate text itself are tappable links.
+    return ikb([[btn("🔍 بررسی عضویت 🔍", "gate:check",
+                     style=STYLE_SUCCESS, emoji_key="check")]])
 
-def ton_invoice_text(amount, wallet, memo, price, disc, final) -> str:
-    return (
-        "📑 فاکتور خرید ارز تون\n\n"
-        f"💫 مقدار خرید: {amount} تون\n"
-        f"🏦 ولت آدرس دریافتی: {wallet}\n"
-        f"💬 ممو/کامنت ولت: {memo}\n"
-        f"💰 مبلغ فاکتور:  {fmt(price)} تومان\n"
-        f"🎁 کل موجودی تخفیف:  {fmt(disc)} تومان\n\n"
-        f"💡 حداکثر تخفیف قابل اعمال:  {fmt(min(disc, price))} تومان\n\n"
-        f"💳 مبلغ نهایی:  {fmt(final)} تومان\n\n"
-        "🔮 در صورتی که جزئیات بالا مورد تأیید شماست ✓ \n"
-        "روی دکمه «تأیید ✅» کلیک کنید."
-    )
 
-def ton_success_text(amount, wallet, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت ثبت شد.\n\n"
-        "⛏️نوع خدمات : خرید ارز تون\n"
-        f"🔢 تعداد : {amount}\n"
-        f"📎 آدرس ولت : {wallet}\n"
-        f"💰 مبلغ پرداختی :  {fmt(price)} تومان\n"
-        f"🔑 کد پیگیری سفارش : {order_id}\n\n"
-        "⏳ سفارش شما در حال پردازش است و به‌زودی وضعیت آن از طریق ربات اطلاع‌رسانی خواهد شد.\n\n"
-        "🙏 از اعتماد شما سپاسگزاریم."
-    )
+def back_kb(callback: str = "nav:shop") -> InlineKeyboardMarkup:
+    # Brown in the original = back/secondary -> default style (no style).
+    return ikb([[btn("بــرگـشـت", callback)]])
 
-def ton_done_text(amount, wallet, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت انجام شد 🎉\n\n"
-        "☝️اطلاعات سفارش:\n\n"
-        "ℹ️ نوع خدمات: خرید ارز تون\n"
-        f"👀 تعداد: {amount} TON\n"
-        f"🔗 ولت تون: {wallet}\n"
-        f"💳 مبلغ نهایی پرداخت شده:  {fmt(price)} تومان\n"
-        f"🔓 کد پیگیری سفارش: {order_id}\n\n"
-        "😊 از اعتماد و انتخاب شما سپاسگزاریم."
-    )
 
-def stars_invoice_text(count, username, price, disc, final) -> str:
-    return (
-        "⏰ فاکتور خرید استارز\n\n"
-        f"💫 مقدار خرید: {count}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💰 مبلغ فاکتور:  {fmt(price)} تومان\n"
-        f"🎁 کل موجودی تخفیف:  {fmt(disc)} تومان\n\n"
-        f"💡 حداکثر تخفیف قابل اعمال:  {fmt(min(disc, price))} تومان\n\n"
-        f"💳 مبلغ نهایی:  {fmt(final)} تومان\n\n"
-        "🍾 در صورتی که جزئیات بالا مورد تأیید شماست \n\n"
-        "روی دکمه «تأیید ✅» کلیک کنید."
-    )
+def shop_menu_kb() -> InlineKeyboardMarkup:
+    """Product inline menu: layout and colours exactly as observed."""
+    return ikb([
+        [btn("سفارش های اخیر من", "acc:orders", style=STYLE_SUCCESS)],
+        [btn("استارز", "shop:stars", style=STYLE_PRIMARY, emoji_key="star"),
+         btn("پــرمــیــوم", "shop:premium", style=STYLE_PRIMARY, emoji_key="premium")],
+        [btn("خرید رمز ارز", "shop:crypto", style=STYLE_PRIMARY, emoji_key="crypto")],
+        [btn("گــیفــت اسـتــارزی", "shop:gifts", style=STYLE_PRIMARY, emoji_key="gift"),
+         btn("ریاکـشـن اسـتــارزی", "shop:reactions", style=STYLE_PRIMARY, emoji_key="reaction")],
+        [btn("بــوســت تـلـگـرام", "shop:boost", style=STYLE_PRIMARY, emoji_key="boost")],
+        [btn("بــرگـشـت", "nav:main")],
+    ])
 
-def stars_success_text(count, username, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت ثبت شد!\n\n"
-        "⛏️ نوع خدمات: خرید استارز تلگرام\n"
-        f"⭐️ تعداد: {count} استارز\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💰 مبلغ پرداختی:  {fmt(price)} تومان\n"
-        f"🔑 کد پیگیری سفارش : {order_id}\n\n"
-        "⏳ سفارش شما در حال پردازش است و به‌زودی وضعیت آن از طریق ربات اطلاع‌رسانی خواهد شد.\n\n"
-        "🙏 از اعتماد شما سپاسگزاریم."
-    )
 
-def stars_done_text(count, username, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت انجام شد 🎉\n\n"
-        "☝️اطلاعات سفارش:\n\n"
-        "ℹ️ نوع خدمات: خرید استارز تلگرام\n"
-        f"⭐️ تعداد: {count} استارز\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💳 مبلغ نهایی پرداخت شده:  {fmt(price)} تومان\n"
-        f"🔓 کد پیگیری سفارش: {order_id}\n\n"
-        "😊 از اعتماد و انتخاب شما سپاسگزاریم."
-    )
+def recipient_kb(first_name: str) -> InlineKeyboardMarkup:
+    return ikb([
+        [btn(f"👤 برای خودم ({first_name})", "rcpt:self", style=STYLE_SUCCESS)],
+        [btn("بــرگـشـت", "nav:shop")],
+    ])
 
-def admin_stars_text(user, count, username, price, order_id) -> str:
-    uname = f"@{user.username}" if user.username else "---"
-    return (
-        "🛒 سفارش جدید - استارز تلگرام\n\n"
-        f"👤 کاربر: {user.full_name} ({uname})\n"
-        f"🆔 آیدی عددی: {user.id}\n"
-        f"⭐️ تعداد استارز: {count}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💰 مبلغ پرداخت‌شده: {fmt(price)} تومان\n"
-        f"🔢 کد پیگیری: {order_id}"
-    )
 
-def gift_label(key: str) -> str:
-    g = GIFTS[key]
-    return f"گیفت {g['name']} ({g['stars']} ⭐️)"
+def gift_recipient_kb(first_name: str) -> InlineKeyboardMarkup:
+    """Recipient keyboard for gifts, with the hide/comment toggles (§9)."""
+    return ikb([
+        [btn(f"👤 برای خودم ({first_name})", "rcpt:self", style=STYLE_SUCCESS)],
+        [btn("🙈 مخفی کردن از پروفایل", "giftx:hide", style=STYLE_PRIMARY),
+         btn("✍️ افزودن متن همراه", "giftx:comment", style=STYLE_PRIMARY)],
+        [btn("بــرگـشـت", "nav:shop")],
+    ])
 
-def gift_invoice_text(key, username, hidden, comment, price, disc, final) -> str:
-    hide_str = "✅ بله" if hidden else "❌ خیر"
-    comment_str = comment if comment else "ندارد"
-    return (
-        "📑 فاکتور خرید گیفت\n\n"
-        f"💫 مقدار خرید: {gift_label(key)}\n"
-        f"🔗 یوزر دریافت‌کننده: {username}\n"
-        f"🔒 گیفت هاید: {hide_str}\n"
-        f"کامنت : {comment_str}\n\n"
-        f"💰 مبلغ فاکتور:  {fmt(price)} تومان\n"
-        f"🎁 کل موجودی تخفیف:  {fmt(disc)} تومان\n\n"
-        f"💡 حداکثر تخفیف قابل اعمال:  {fmt(min(disc, price))} تومان\n\n"
-        f"💳 مبلغ نهایی:  {fmt(final)} تومان\n\n"
-        "🔮 در صورتی که جزئیات بالا مورد تأیید شماست ✓ \n"
-        "روی دکمه «تأیید ✅» کلیک کنید."
-    )
 
-def gift_success_text(key, username, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت ثبت شد!\n\n"
-        "⛏️ نوع خدمات: خرید گیفت استارز\n"
-        f"🎁 گیفت: {gift_label(key)}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💰 مبلغ پرداختی:  {fmt(price)} تومان\n"
-        f"🔑 کد پیگیری سفارش : {order_id}\n\n"
-        "⏳ سفارش شما در حال پردازش است و به‌زودی وضعیت آن از طریق ربات اطلاع‌رسانی خواهد شد.\n\n"
-        "🙏 از اعتماد شما سپاسگزاریم."
-    )
-
-def gift_done_text(key, username, price, order_id) -> str:
-    return (
-        "✅ سفارش شما با موفقیت انجام شد 🎉\n\n"
-        "☝️اطلاعات سفارش:\n\n"
-        "ℹ️ نوع خدمات: خرید گیفت استارز\n"
-        f"🎁 گیفت: {gift_label(key)}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"💳 مبلغ نهایی پرداخت شده:  {fmt(price)} تومان\n"
-        f"🔓 کد پیگیری سفارش: {order_id}\n\n"
-        "😊 از اعتماد و انتخاب شما سپاسگزاریم."
-    )
-
-def admin_gift_text(user, key, username, hidden, comment, price, order_id) -> str:
-    uname = f"@{user.username}" if user.username else "---"
-    hide_str = "✅ بله" if hidden else "❌ خیر"
-    comment_display = f"<code>{comment}</code>" if comment else "ندارد"
-    return (
-        "🛒 سفارش جدید - گیفت استارز\n\n"
-        f"👤 کاربر: {user.full_name} ({uname})\n"
-        f"🆔 آیدی عددی: {user.id}\n"
-        f"🎁 گیفت: {gift_label(key)}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"🔒 هاید: {hide_str}\n"
-        f"💬 کامنت: {comment_display}\n"
-        f"💰 مبلغ پرداخت‌شده: {fmt(price)} تومان\n"
-        f"🔢 کد پیگیری: {order_id}"
-    )
-
-def admin_support_text(user, message_text: str) -> str:
-    uname = f"@{user.username}" if user.username else "---"
-    return (
-        "📨 پیام جدید پشتیبانی\n\n"
-        f"👤 کاربر: {user.full_name} ({uname})\n"
-        f"🆔 آیدی عددی: {user.id}\n\n"
-        f"💬 متن پیام:\n{message_text}"
-    )
-
-def order_report_fields(order: dict):
-    if order["type"] == "premium":
-        return "پرمیوم تلگرام", "💎", f"{order['plan']} ماهه"
-    if order["type"] == "ton":
-        return "خرید ارز تون", "💱", f"{order['amount']} TON"
-    if order["type"] == "stars":
-        return "استارز تلگرام", "⭐️", f"{order['count']} 🌟"
-    if order["type"] == "referral_reward":
-        return "جایزه رفرال", "🎁", gift_label(order["key"])
-    
-    return "گیفت استارز", "🎁", gift_label(order["key"])
-
-def price_display(order: dict) -> str:
-    if order.get("price", 0) <= 0:
-        return "رایگان 🎁"
-    return f"{fmt(order['price'])} تومان"
-
-def report_text(buyer_name: str, order: dict) -> str:
-    label, emoji, qty = order_report_fields(order)
-    return (
-        "🛍 خرید موفق ✅\n\n"
-        f"👤 خریدار: {buyer_name}\n"
-        f"🛒 سفارش : {label} {emoji}\n"
-        f"⛏️ تعداد: {qty}\n"
-        f"💰 مبلغ پرداخت شده :  {price_display(order)} \n\n"
-        f"⏰ {persian_now_str()} \n"
-        f"📱 @{BOT_USERNAME}"
-    )
-
-def order_status_text(order: dict) -> str:
-    type_ = order["type"]
-    status_label = "تکمیل شده ✅" if order.get("status") == "done" else "در حال انجام ⏳"
-
-    if type_ == "premium":
-        label, emoji = "پرمیوم تلگرام", "💎"
-        qty = f"{order['plan']} ماهه"
-        extra = f"📎 یوزر دریافت‌کننده: {order['username']}"
-    elif type_ == "ton":
-        label, emoji = "خرید ارز تون", "⚡️"
-        qty = f"{order['amount']} تون"
-        extra = f"🔓 آدرس ولت کاربر دریافت کننده: {order['wallet']}"
-    elif type_ == "stars":
-        label, emoji = "استارز تلگرام", "⭐️"
-        qty = f"{order['count']} عدد"
-        extra = f"📎 یوزر دریافت‌کننده: {order['username']}"
-    elif type_ == "referral_reward":
-        label, emoji = "جایزه رفرال", "🎁"
-        qty = gift_label(order["key"])
-        extra = f"📎 یوزر دریافت‌کننده: {order['username']}"
-    else:  
-        label, emoji = "گیفت استارز", "🎁"
-        qty = gift_label(order["key"])
-        extra = f"📎 یوزر دریافت‌کننده: {order['username']}"
-
-    date_raw = order.get("created_at", persian_now_str())
-    parts = date_raw.split()
-    date_display = f"{parts[0]} ساعت {parts[-1]}" if len(parts) >= 2 else date_raw
-
-    return (
-        "🔢 مشخصات سفارش \n\n"
-        f"📦 نوع سفارش: {label} {emoji}\n"
-        f"📊 تعداد: {qty}\n"
-        f"💼 قیمت:  {price_display(order)}\n"
-        f"📱 وضعیت: {status_label}\n\n\n"
-        f"{extra}\n"
-        f"🗓️ تاریخ و ساعت: {date_display}"
-    )
-
-def admin_panel_text() -> str:
-    status = "🟢 روشن" if BOT_ENABLED else "🔴 خاموش"
-    ref_status = "🟢 فعال" if REFERRAL_POINTS_ENABLED else "🔴 غیرفعال"
-    return (
-        "🛠 پنل مدیریت ربات\n\n"
-        f"وضعیت فعلی ربات: {status}\n"
-        f"وضعیت جایزه دعوت: {ref_status}\n\n"
-        "از گزینه‌های زیر یکی رو انتخاب کن:"
-    )
-
-def broadcast_confirm_text(text: str) -> str:
-    return (
-        "📢 متن زیر برای تمام کاربران ربات ارسال خواهد شد:\n\n"
-        f"{text}\n\n"
-        "آیا مطمئن هستید؟"
-    )
-
-def broadcast_message_text(text: str) -> str:
-    return f"👤 پیام مدیریت به تمام کاربران\n\n{text}"
-
-def broadcast_done_text(success: int, fail: int) -> str:
-    return f"✅ پیام به {success} کاربر ارسال شد.\n❌ ارسال به {fail} کاربر ناموفق بود."
-
-def view_users_text() -> str:
-    if not USERS:
-        return ADMIN_VIEW_USERS_EMPTY_TEXT
-    lines = []
-    for uid, udata in USERS.items():
-        name = USER_NAMES.get(uid, "ناشناس")
-        lines.append(f"👤 {name} | 🆔 {uid} | 💰 {fmt(udata['balance'])} تومان")
-    header = f"👥 کاربران ربات ({len(USERS)} نفر)\n\n"
-    body = "\n".join(lines)
-    full = header + body
-    if len(full) > 4000:
-        full = full[:4000] + "\n\n...و بقیه (متن بریده شد)"
-    return full
-
-def admin_stars_price_text() -> str:
-    return f"⭐️ قیمت فعلی هر ۱ استارز:\n\n💰 {fmt(STARS_PRICE)} تومان"
-
-def admin_ask_stars_price_text() -> str:
-    return "✏️ قیمت جدید هر ۱ استارز رو به تومان وارد کن:"
-
-def admin_ton_price_text() -> str:
-    price_per_tenth = round(TON_PRICE * MIN_TON)
-    return f"💱 قیمت فعلی هر {MIN_TON} TON:\n\n💰 {fmt(price_per_tenth)} تومان"
-
-def admin_ask_ton_price_text() -> str:
-    return f"✏️ قیمت جدید هر {MIN_TON} TON رو به تومان وارد کن:"
-
-def admin_premium_price_text() -> str:
-    return (
-        "💎 قیمت‌های فعلی پرمیوم تلگرام:\n\n"
-        f"🔹 3 ماهه:  {fmt(PREMIUM_PRICES['3'])} تومان\n"
-        f"🔹 6 ماهه:  {fmt(PREMIUM_PRICES['6'])} تومان\n"
-        f"🔹 12 ماهه:  {fmt(PREMIUM_PRICES['12'])} تومان"
-    )
-
-def admin_ask_premium_price_text(plan: str) -> str:
-    return f"✏️ قیمت جدید پلن {plan} ماهه رو به تومان وارد کن:"
-
-def admin_gift_price_detail_text(key: str) -> str:
-    return f"{gift_label(key)}\n\n💰 قیمت فعلی: {fmt(GIFTS[key]['price'])} تومان"
-
-def admin_ask_gift_price_text(key: str) -> str:
-    return f"✏️ قیمت جدید {gift_label(key)} رو به تومان وارد کن:"
-
-def admin_daily_limit_text() -> str:
-    return (
-        "⚙️ تنظیم سقف شارژ روزانه\n\n"
-        f"💳 سقف مجاز فعلی: {fmt(DAILY_LIMIT)} تومان\n\n"
-        "این مقدار حداکثر شارژ هر کاربر در روز است."
-    )
-
-def admin_ask_daily_limit_text() -> str:
-    return (
-        f"✏️ سقف مجاز شارژ روزانه جدید رو به تومان وارد کن:\n\n"
-        f"(سقف فعلی: {fmt(DAILY_LIMIT)} تومان)"
-    )
-
-def admin_profit_menu_text() -> str:
-    return "📈 تغییر درصد سود محصولات\n\nمحصول مورد نظر رو انتخاب کن:"
-
-def admin_profit_stars_text() -> str:
-    pct = PROFIT_PERCENT["stars"]
-    base = BASE_STARS_PRICE * 50
-    profit_amt = round(base * pct / 100)
-    sell = STARS_PRICE * 50
-    return (
-        "⭐️ درصد سود استارز تلگرام\n\n"
-        f"📦 مقدار نمایشی: {STARS_MIN} استارز\n"
-        f"💵 قیمت پایه {STARS_MIN} استارز:  {fmt(base)} تومان\n"
-        f"📈 درصد سود فعلی: {pct}٪\n"
-        f"💰 مقدار سود:  {fmt(profit_amt)} تومان\n"
-        f"🏷 قیمت فروش {STARS_MIN} استارز:  {fmt(sell)} تومان"
-    )
-
-def admin_profit_ton_text() -> str:
-    pct = PROFIT_PERCENT["ton"]
-    base = BASE_TON_PRICE
-    profit_amt = round(base * pct / 100)
-    sell = TON_PRICE
-    return (
-        "💱 درصد سود ارز تون\n\n"
-        f"📦 مقدار نمایشی: ۱ TON\n"
-        f"💵 قیمت پایه ۱ TON:  {fmt(base)} تومان\n"
-        f"📈 درصد سود فعلی: {pct}٪\n"
-        f"💰 مقدار سود:  {fmt(profit_amt)} تومان\n"
-        f"🏷 قیمت فروش ۱ TON:  {fmt(sell)} تومان"
-    )
-
-def admin_profit_gift_text() -> str:
-    pct = PROFIT_PERCENT["gift"]
-    base_per_star = BASE_STARS_PRICE
-    sell_per_star = GIFT_STAR_PRICE
-    profit_amt = sell_per_star - base_per_star
-    return (
-        "🎀 درصد سود گیفت استارز\n\n"
-        f"📦 مقدار نمایشی: هر استارز گیفت\n"
-        f"💵 قیمت پایه هر استارز:  {fmt(base_per_star)} تومان\n"
-        f"📈 درصد سود فعلی: {pct}٪\n"
-        f"💰 مقدار سود هر استارز:  {fmt(profit_amt)} تومان\n"
-        f"🏷 قیمت فروش هر استارز گیفت:  {fmt(sell_per_star)} تومان\n\n"
-        "⚙️ این درصد روی قیمت همه گیفت‌ها اعمال می‌شود."
-    )
-
-def admin_profit_premium_text() -> str:
-    pct = PROFIT_PERCENT["premium"]
-    lines = []
-    for plan, base in BASE_PREMIUM_PRICES.items():
-        sell = PREMIUM_PRICES[plan]
-        profit_amt = sell - base
-        lines.append(f"🔹 {plan} ماهه: {fmt(base)} ← {fmt(sell)} تومان (+{fmt(profit_amt)})")
-    return (
-        "💎 درصد سود پرمیوم تلگرام\n\n"
-        f"📈 درصد سود فعلی: {pct}٪\n\n"
-        + "\n".join(lines)
-    )
-
-def admin_ask_profit_text(product_fa: str) -> str:
-    return f"✏️ درصد سود جدید {product_fa} رو وارد کن (فقط عدد، بدون %):"
-
-def admin_ton_text(user, amount, wallet, memo, price, order_id) -> str:
-    uname = f"@{user.username}" if user.username else "---"
-    return (
-        "🛒 سفارش جدید - خرید ارز تون\n\n"
-        f"👤 کاربر: {user.full_name} ({uname})\n"
-        f"🆔 آیدی عددی: {user.id}\n"
-        f"💫 مقدار: {amount} TON\n"
-        f"🏦 آدرس ولت:\n<code>{wallet}</code>\n"
-        f"💬 ممو: {memo}\n"
-        f"💰 مبلغ پرداخت‌شده: {fmt(price)} تومان\n"
-        f"🔢 کد پیگیری: {order_id}"
-    )
-
-def insufficient_text(shortfall: int) -> str:
-    return (
-        f"برای ادامه خرید مبلغ کمبود شما {fmt(shortfall)} تومان است. "
-        "یکی از روش های زیر را برای شارژ سریع انتخاب کنید:"
-    )
-
-def wallet_text(balance: int, remaining: int) -> str:
-    return (
-        "کیف پول 💰\n\n"
-        f"موجودی شما:  {fmt(balance)} تومان 💸\n"
-        f"باقی مانده سقف مجاز افزایش موجودی تومانی امروز:  {fmt(remaining)} 🚀\n\n"
-        "برای افزایش موجودی خود روی دکمه زیر کلیک کنید 👇"
-    )
-
-def toman_payment_text(remaining: int) -> str:
-    return (
-        "💳 پرداخت تومانی \n\n"
-        "ابتدا مبلغی که قصد دارید به موجودی خود اضافه کنید را وارد کنید.\n\n\n"
-        f"📱 باقیمانده سقف مجاز پرداخت تومانی امروز :  {fmt(remaining)} تومان\n\n\n"
-        "‼️ توجه کنید که مبلغ واریزی نباید بیشتر از مبلغ سقف مجاز باشد ، "
-        "در غیر اینصورت حساب شما فقط در حد سقف مجاز شارژ خواهد شد "
-        "و مسئولیت آن به عهده خودتان است ❌"
-    )
-
-def daily_limit_exceeded_text(remaining: int) -> str:
-    if remaining <= 0:
-        return (
-            "❌ سقف مجاز شارژ تومانی امروز شما تموم شده.\n\n"
-            "لطفا فردا دوباره تلاش کن یا با پشتیبانی در ارتباط باش."
-        )
-    return (
-        "❌ مبلغی که وارد کردی بیشتر از سقف مجاز باقی‌مونده امروزته.\n\n"
-        f"📱 سقف مجاز باقی‌مونده امروز شما:  {fmt(remaining)} تومان\n\n"
-        "لطفا مبلغ کمتر یا مساوی همین مقدار رو وارد کن."
-    )
-
-def card_details_text(amount: int) -> str:
-    return (
-        f"💸 مبلغ واریزی:   {fmt(amount)} تومان\n\n"
-        "💼 شماره کارت جهت واریز :\n\n"
-        f"<code>{CARD_NUMBER}</code>\n\n"
-        f"👤 به نام: {CARD_HOLDER}\n\n"
-        "⚡️ لطفا پس از واریز پول،  «دکمه ارسال رسید» را بزنید و سپس "
-        "رسید پرداخت را بصورت عکس ارسال کنید\n\n"
-        "❗️توجه: چنانچه رسید بصورت متن بود از آن اسکرین شات بگیرید و اسکرین شات را ارسال کنید.\n\n"
-        "❗️در صورت مغایرت مبلغ تعیین شده با مبلغ واریز شده به کارت مسئولیت آن به عهده خودتان است."
-    )
-
-def admin_topup_caption(user, amount: int, req_id: str) -> str:
-    uname = f"@{user.username}" if user.username else "---"
-    return (
-        "🧾 درخواست افزایش موجودی جدید\n\n"
-        f"👤 کاربر: {user.full_name} ({uname})\n"
-        f"🆔 آیدی عددی: {user.id}\n"
-        f"💸 مبلغ: {fmt(amount)} تومان\n"
-        f"🔢 شماره درخواست: {req_id}"
-    )
-
-def approved_text(balance: int) -> str:
-    return (
-        "🔥 مشتری عزیز\n\n"
-        "✔️ رسید افزایش موجودی شما با موفقیت تایید شد\n"
-        f"موجودی شما:  {fmt(balance)} تومان"
-    )
-
-def rejected_text(reason: str) -> str:
-    return f"❌ متاسفانه درخواست افزایش موجودی شما رد شد.\n\nدلیل: {reason}"
-
-def account_text(user) -> str:
-    u = get_user(user.id)
-    name = user.full_name or (f"@{user.username}" if user.username else "بدون نام")
-    last5 = u["orders"][-5:][::-1]
-    orders_block = "\n".join(last5) if last5 else "هنوز سفارشی ثبت نکرده‌اید"
-    return (
-        "👤 حساب کاربری شما\n\n"
-        f"🔴 نام : {name}\n"
-        f"🔴 آیدی عددی : {user.id}\n\n\n"
-        f"⭐️ امتیاز شما : {u['score']} امتیاز\n"
-        f"⭐️ زیر مجموعه های شما : {u['referrals']} نفر\n\n"
-        "📊 آخرین 5 سفارش شما:\n"
-        f"<blockquote>{orders_block}</blockquote>\n\n"
-        f"💰 موجودی فعلی:  {fmt(u['balance'])} تومان\n"
-        f"🎁 موجودی تخفیف:  {fmt(u['discount_balance'])} تومان"
-    )
-
-def referral_text(user) -> str:
-    u = get_user(user.id)
-    link = f"https://t.me/{BOT_USERNAME}?start=ref_{user.id}"
-    return (
-        "👥 زیرمجموعه‌گیری ( Referral System )\n\n"
-        f"🔗 لینک اختصاصی شما :\n{link}\n\n"
-        f"👥 زیرمجموعه‌ها : {u['referrals']} نفر\n"
-        f"💰 درآمد شما :  {fmt(u['discount_balance'])} تومان\n"
-        f"🏅 امتیاز رفرال : {u['score']}\n\n"
-        "❗️ توضیحات سیستم رفرال :\n\n"
-        "• با ارسال لینک اختصاصی خود ، دوستانتان را به ربات دعوت کنید.\n\n"
-        f"• هر زمان زیرمجموعه‌ی شما خریدی انجام دهد، {REFERRAL_COMMISSION_PERCENT}٪ از مبلغ "
-        "آن خرید به موجودی تخفیف شما اضافه می‌شود.\n\n"
-        "• اگر در تایم‌های اعلام‌شده توسط ادمین زیرمجموعه بگیرید ، به ازای هر دعوت "
-        "1 امتیاز به امتیاز رفرال شما اضافه می‌شود.\n\n"
-        f"• تایم‌ها از طریق اطلاع‌رسانی ربات و کانال تلگرام @{TRUST_CHANNEL} اعلام می‌شوند\n\n"
-        f"• درصورت داشتن هر {REFERRAL_POINTS_REQUIRED} امتیاز "
-        "شما قادر به دریافت یک جایزه هستید\n\n"
-        "(جایزه : گیفت تدی یا قلب 15 استارزی به انتخاب خودتان)"
-    )
-
-def referral_notification_text(
-    invited_name: str,
-    point_awarded: bool,
-    total_referrals: int = 0,
-    total_discount: int = 0,
-    total_score: int = 0,
-) -> str:
-    text = (
-        "🎉 تبریک! یک زیرمجموعه جدید داری!\n\n"
-        f"👤 کاربر «{invited_name}» با لینک دعوت شما عضو ربات شد.\n\n"
-    )
-    if point_awarded:
-        text += f"🏅 1 امتیاز رفرال به امتیازهای شما اضافه شد.\n"
-    text += (
-        "\n━━━━━━━━━━━━━━━━━\n"
-        f"👥 کل زیرمجموعه‌های شما: {total_referrals} نفر\n"
-        f"💸 موجودی تخفیف شما: {fmt(total_discount)} تومان\n"
-        f"🏅 امتیاز رفرال شما: {total_score}\n\n"
-        f"💡 هر خریدی که زیرمجموعه‌تون انجام بده، {REFERRAL_COMMISSION_PERCENT}٪ "
-        "از مبلغ خرید به موجودی تخفیف شما اضافه میشه."
-    )
-    return text
-
-def referral_reward_select_text() -> str:
-    return "🎁 یکی از گیفت‌های زیر رو به عنوان جایزه رفرال انتخاب کن:"
-
-def referral_reward_invoice_text(key: str, username: str) -> str:
-    return (
-        "🎁 فاکتور جایزه رفرال\n\n"
-        f"💫 جایزه: {gift_label(key)}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"🏅 امتیاز مصرفی: {REFERRAL_POINTS_REQUIRED}\n"
-        "💰 مبلغ قابل پرداخت: رایگان 🎁\n\n"
-        "🍾 در صورتی که جزئیات بالا مورد تأیید شماست \n\n"
-        "روی دکمه «تأیید ✅» کلیک کنید."
-    )
-
-def referral_reward_success_text(key: str, username: str, order_id: str) -> str:
-    return (
-        "✅ جایزه رفرال شما با موفقیت ثبت شد!\n\n"
-        f"🎁 جایزه: {gift_label(key)}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        "💰 مبلغ پرداختی: رایگان 🎁\n"
-        f"🔑 کد پیگیری سفارش : {order_id}\n\n"
-        "⏳ سفارش شما در حال پردازش است و به‌زودی وضعیت آن از طریق ربات اطلاع‌رسانی خواهد شد.\n\n"
-        "🙏 از همراهی شما سپاسگزاریم."
-    )
-
-def admin_referral_reward_text(user, key: str, username: str, order_id: str) -> str:
-    uname = f"@{user.username}" if user.username else "---"
-    return (
-        "🎁 سفارش جدید - جایزه رفرال (رایگان)\n\n"
-        f"👤 کاربر: {user.full_name} ({uname})\n"
-        f"🆔 آیدی عددی: {user.id}\n"
-        f"🎁 گیفت: {gift_label(key)}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        f"🔢 کد پیگیری: {order_id}"
-    )
-
-def referral_reward_done_text(key: str, username: str, order_id: str) -> str:
-    return (
-        "✅ جایزه رفرال شما با موفقیت انجام شد 🎉\n\n"
-        "☝️اطلاعات سفارش:\n\n"
-        "ℹ️ نوع خدمات: جایزه رفرال\n"
-        f"🎁 گیفت: {gift_label(key)}\n"
-        f"📎 یوزر دریافت‌کننده: {username}\n"
-        "💳 مبلغ نهایی پرداخت شده: رایگان 🎁\n"
-        f"🔓 کد پیگیری سفارش: {order_id}\n\n"
-        "😊 از همراهی شما سپاسگزاریم."
-    )
-
-def main_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
+def invoice_kb(has_discount_balance: bool, has_code: bool) -> InlineKeyboardMarkup:
     rows = [
-        [KeyboardButton("🛒 خرید محصول")],
-        [KeyboardButton("👛 شارژ موجودی"), KeyboardButton("🔗 لینک دعوت من")],
-        [KeyboardButton("👤 حساب کاربری")],
-        [KeyboardButton("📋 پیگیری سفارش"), KeyboardButton("📞 پشتیبانی")],
-        [KeyboardButton("🔽 چطور میتوانم اعتماد کنم؟")],
+        [btn("تــایــیــد ✅", "inv:confirm", style=STYLE_SUCCESS),
+         btn("لــغــو خـریـد", "inv:cancel")],
     ]
-    if is_admin:
-        rows.append([KeyboardButton("🛠 پنل ادمین")])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+    second = []
+    if has_discount_balance:
+        second.append(btn("اعمال تخفیف", "inv:use_discount",
+                          style=STYLE_PRIMARY))
+    if has_code:
+        second.append(btn("حذف کد تخفیف", "inv:remove_code",
+                          style=STYLE_DANGER))
+    else:
+        second.append(btn("اعمال کد تخفیف", "inv:code",
+                          style=STYLE_PRIMARY))
+    if second:
+        rows.append(second)
+    return ikb(rows)
 
-def product_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("💎 پرمیوم تلگرام", callback_data="product_premium"),
-            InlineKeyboardButton("⭐️ استارز تلگرام", callback_data="product_stars"),
-        ],
-        [
-            InlineKeyboardButton("🎀 گیفت استارز", callback_data="product_gift_stars"),
-            InlineKeyboardButton("💱 خرید ارز تون", callback_data="product_buy_ton"),
-        ],
-        [InlineKeyboardButton("🖼 گیفت NFT", callback_data="product_gift_nft")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_welcome")],
-    ])
 
-def premium_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("3 ماه", callback_data="premium_3"),
-            InlineKeyboardButton("6 ماه", callback_data="premium_6"),
-            InlineKeyboardButton("12 ماه", callback_data="premium_12"),
-        ],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_products")],
-    ])
+def invoice_text(data: dict, user) -> str:
+    title = data.get("title", "")
+    lines = [f"⏰ فاکتور خرید {title}".rstrip(), ""]
+    if data.get("qty_label"):
+        lines.append(f"💫 مقدار خرید: {data['qty_label']}")
+    lines.append(f"🔗 یوزر دریافتکننده: {data.get('recipient', '—')}")
+    lines.append(f"💰 مبلغ فاکتور: {fmt(data['gross'])} تومان")
+    if data.get("code"):
+        lines.append(
+            f"🎫 تخفیف کد: {data['code_percent']}% "
+            f"({fmt(data.get('code_discount', 0))} تومان)")
+    lines.append(f"🎁 کل موجودی تخفیف: {fmt(user['discount_balance'])} تومان")
+    max_disc = min(int(user["discount_balance"]), int(data["gross"]))
+    lines.append(f"💡 حداکثر تخفیف قابل اعمال: {fmt(max_disc)} تومان")
+    if data.get("use_discount"):
+        lines.append(
+            f"🎁 تخفیف موجودی: {fmt(data.get('discount_used', 0))} تومان")
+    lines.append(f"💳 مبلغ نهایی: {fmt(data['payable'])} تومان")
+    lines.append("")
+    lines.append("💼 در صورتی که جزئیات بالا مورد تأیید شماست ✓ روی دکمه «تأیید ✅» کلیک کنید.")
+    return "\n".join(lines)
 
-def ask_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👤 برای خودم", callback_data="username_self")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_premium")],
-    ])
 
-def confirm_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ بله", callback_data="confirm_yes"),
-        InlineKeyboardButton("❌ خیر", callback_data="confirm_no"),
-    ]])
+# ---------------------------------------------------------------------------
+# Forced-join gate
+# ---------------------------------------------------------------------------
 
-def invoice_kb(discount_applied: bool = False) -> InlineKeyboardMarkup:
-    discount_label = "❌ لغو تخفیف" if discount_applied else "💸 اعمال تخفیف"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("تأیید ✅", callback_data="invoice_confirm")],
-        [
-            InlineKeyboardButton(discount_label, callback_data="invoice_discount"),
-            InlineKeyboardButton("❌ کنسل", callback_data="invoice_cancel"),
-        ],
-    ])
+async def is_member(bot: Bot, user_id: int) -> bool:
+    if get_setting("gate_enabled") != "1" or user_id in ADMIN_IDS:
+        return True
+    for ch in required_channels():
+        try:
+            member = await bot.get_chat_member(ch, user_id)
+        except TelegramBadRequest:
+            return False
+        if member.status in ("left", "kicked"):
+            return False
+    return True
 
-def insufficient_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💳 کارت به کارت", callback_data="topup_from_invoice")],
-        [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="back_to_products")],
-    ])
 
-def wallet_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("افزایش موجودی", callback_data="wallet_increase")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_welcome")],
-    ])
+@router.callback_query(F.data == "gate:check")
+async def gate_check(call: CallbackQuery, state: FSMContext):
+    if await is_member(call.bot, call.from_user.id):
+        await call.answer(GATE_SUCCESS_POPUP, show_alert=True)
+        await state.clear()
+        user = ensure_user(call.from_user.id, call.from_user.full_name,
+                           call.from_user.username)
+        try:
+            await call.message.delete()
+        except TelegramBadRequest:
+            pass
+        await call.message.answer(
+            WELCOME_TEXT, reply_markup=main_reply_kb())
+        _ = user
+    else:
+        await call.answer(GATE_FAIL_POPUP, show_alert=True)
 
-def wallet_increase_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💳 پرداخت تومانی", callback_data="topup_from_wallet")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="wallet_back")],
-    ])
 
-def toman_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="topup_back")]
-    ])
+async def require_member(message: Message, state: FSMContext) -> bool:
+    """Returns True when the user may continue; otherwise sends the gate."""
+    if await is_member(message.bot, message.from_user.id):
+        return True
+    await state.clear()
+    await message.answer(GATE_TEXT, reply_markup=gate_kb())
+    return False
 
-def card_details_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="card_back"),
-        InlineKeyboardButton("📨 ارسال رسید", callback_data="send_receipt"),
-    ]])
 
-def receipt_prompt_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="receipt_back")]
-    ])
+# ---------------------------------------------------------------------------
+# Waiting-state rule (standing rule from the user's other bots):
+# pressing another menu button — or /start / /cancel — ALWAYS exits the
+# current FSM state and the newly pressed button works immediately.
+# This handler is registered FIRST so it wins over every state handler.
+# ---------------------------------------------------------------------------
 
-def admin_topup_kb(req_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ تایید", callback_data=f"topup_approve_{req_id}"),
-        InlineKeyboardButton("❌ رد", callback_data=f"topup_reject_{req_id}"),
-    ]])
+@router.message(F.text.in_(MAIN_MENU_LABELS))
+async def menu_button_any_state(message: Message, state: FSMContext):
+    await state.clear()
+    if not await require_member(message, state):
+        return
+    ensure_user(message.from_user.id, message.from_user.full_name,
+                message.from_user.username)
+    handler = {
+        LBL_SHOP: show_shop_menu,
+        LBL_TOPUP: show_topup,
+        LBL_ACCOUNT: show_account,
+        LBL_REFERRAL: show_referral,
+        LBL_SUPPORT: show_support,
+        LBL_TRACK: ask_track_code,
+        LBL_TRUST: show_trust,
+    }[message.text]
+    await handler(message, state)
 
-def admin_order_kb(order_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ انجام شد", callback_data=f"order_done_{order_id}"),
-    ]])
 
-def buy_product_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🛒 خرید محصول", callback_data="back_to_products"),
-    ]])
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext, command=None):
+    await state.clear()
+    args = (message.text or "").split(maxsplit=1)
+    ref_by = 0
+    if len(args) == 2 and args[1].startswith("ref_"):
+        try:
+            ref_by = int(args[1][4:])
+        except ValueError:
+            ref_by = 0
+    ensure_user(message.from_user.id, message.from_user.full_name,
+                message.from_user.username, ref_by=ref_by)
+    if not await require_member(message, state):
+        return
+    await message.answer(WELCOME_TEXT, reply_markup=main_reply_kb())
 
-def ton_back_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_products"),
-    ]])
 
-def ton_wallet_back_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="ton_back_to_amount"),
-    ]])
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(CANCEL_TEXT, reply_markup=main_reply_kb())
 
-def ton_memo_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ بله، کامنت دارم", callback_data="ton_memo_yes")],
-        [InlineKeyboardButton("❌ رد کردن", callback_data="ton_memo_skip")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="ton_memo_back")],
-    ])
 
-def ton_memo_input_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="ton_memo_input_back"),
-    ]])
+@router.message(F.text == "❌ لغو")
+async def text_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(CANCEL_TEXT, reply_markup=main_reply_kb())
 
-def ton_invoice_kb(discount_applied: bool = False) -> InlineKeyboardMarkup:
-    discount_label = "❌ لغو تخفیف" if discount_applied else "💸 اعمال تخفیف"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("تأیید ✅", callback_data="ton_invoice_confirm")],
-        [
-            InlineKeyboardButton(discount_label, callback_data="ton_invoice_discount"),
-            InlineKeyboardButton("❌ کنسل", callback_data="ton_invoice_cancel"),
-        ],
-    ])
 
-def stars_back_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_products"),
-    ]])
+# ---------------------------------------------------------------------------
+# Main sections (reply-keyboard destinations)
+# ---------------------------------------------------------------------------
 
-def stars_min_error_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_products"),
-    ]])
+async def show_shop_menu(message: Message, state: FSMContext):
+    await message.answer(
+        "🛒 وقتشه محصولت رو انتخاب کنی! 🚀 تمامی سفارشات با بالاترین سرعت و همراه با پشتیبانی کامل انجام میشن تا تجربهای مطمئن و بیدغدغه داشته باشی! 🫶 از لیست زیر ، گزینه مورد نظرت رو انتخاب کن:",
+        reply_markup=shop_menu_kb())
 
-def ask_stars_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👤 برای خودم", callback_data="stars_username_self")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="stars_back_to_amount")],
-    ])
-
-def confirm_stars_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ بله", callback_data="stars_confirm_yes"),
-        InlineKeyboardButton("❌ خیر", callback_data="stars_confirm_no"),
-    ]])
-
-def stars_invoice_kb(discount_applied: bool = False) -> InlineKeyboardMarkup:
-    discount_label = "❌ لغو تخفیف" if discount_applied else "💸 اعمال تخفیف"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("تأیید ✅", callback_data="stars_invoice_confirm")],
-        [
-            InlineKeyboardButton(discount_label, callback_data="stars_invoice_discount"),
-            InlineKeyboardButton("❌ کنسل", callback_data="stars_invoice_cancel"),
-        ],
-    ])
-
-def gift_list_kb() -> InlineKeyboardMarkup:
-    rows = []
-    keys = list(GIFTS.keys())
-    
-    i = 0
-    while i < len(keys):
-        g = GIFTS[keys[i]]
-        label_a = f"{g['emoji']} {g['name']} (⭐️ {g['stars']})"
-        if i + 1 < len(keys):
-            g2 = GIFTS[keys[i + 1]]
-            label_b = f"{g2['emoji']} {g2['name']} (⭐️ {g2['stars']})"
-            rows.append([
-                InlineKeyboardButton(label_a, callback_data=f"gift_select_{keys[i]}"),
-                InlineKeyboardButton(label_b, callback_data=f"gift_select_{keys[i+1]}"),
-            ])
-            i += 2
-        else:
-            rows.append([InlineKeyboardButton(label_a, callback_data=f"gift_select_{keys[i]}")])
-            i += 1
-    rows.append([InlineKeyboardButton("◀️ بازگشت", callback_data="back_to_products")])
-    return InlineKeyboardMarkup(rows)
-
-def ask_gift_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👤 برای خودم", callback_data="gift_username_self")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="gift_back_to_list")],
-    ])
-
-def confirm_gift_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ بله", callback_data="gift_confirm_yes"),
-        InlineKeyboardButton("❌ خیر", callback_data="gift_confirm_no"),
-    ]])
-
-def gift_invoice_kb(hidden: bool, has_comment: bool, discount_applied: bool = False) -> InlineKeyboardMarkup:
-    hide_label = "🔓 هاید کردن" if not hidden else "🔒 لغو هاید بودن"
-    comment_label = "🗑 حذف کامنت" if has_comment else "💬 تنظیم کامنت"
-    comment_cb = "gift_del_comment" if has_comment else "gift_comment_type"
-    discount_label = "❌ لغو تخفیف" if discount_applied else "💸 اعمال تخفیف"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("تأیید ✅", callback_data="gift_invoice_confirm")],
-        [
-            InlineKeyboardButton(discount_label, callback_data="gift_invoice_discount"),
-            InlineKeyboardButton("❌ کنسل", callback_data="gift_invoice_cancel"),
-        ],
-        [
-            InlineKeyboardButton(comment_label, callback_data=comment_cb),
-            InlineKeyboardButton(hide_label, callback_data="gift_toggle_hide"),
-        ],
-    ])
-
-def gift_comment_type_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✍️ عادی (رایگان)", callback_data="gift_comment_free")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="gift_comment_back_to_invoice")],
-    ])
-
-def gift_comment_input_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="gift_comment_input_back"),
-    ]])
 
 def support_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("☎️ ارتباط مستقیم", url=f"https://t.me/{SUPPORT_USERNAME}"),
-        InlineKeyboardButton("💬 ارتباط غیر مستقیم", callback_data="support_indirect"),
-    ]])
-
-def support_indirect_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="support_back"),
-    ]])
-
-def admin_support_kb(ticket_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✍️ پاسخ دادن", callback_data=f"support_reply_{ticket_id}"),
-    ]])
-
-def join_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 عضویت در کانال", url=f"https://t.me/{REQUIRED_CHANNEL}")],
-        [InlineKeyboardButton("✅ عضو شدم", callback_data="check_membership")],
+    return ikb([
+        [btn("ارتباط غیرمستقیم 📧", url="https://t.me/StarziFYHelp",
+             style=STYLE_PRIMARY),
+         btn("ارتباط مستقیم 💬", url="https://t.me/Starzify_Sup",
+             style=STYLE_PRIMARY)],
+        [btn("گروه استارزیفای 👥", url="https://t.me/StarziFy_Chat",
+             style=STYLE_SUCCESS)],
+        [btn("بــرگـشـت", "nav:main")],
     ])
 
-def report_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🛍 حالا اقدام به خرید کن", url=f"https://t.me/{BOT_USERNAME}"),
-    ]])
 
-def track_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔢 کد پیگیری محصول دارم", callback_data="track_have_code"),
-    ]])
-
-def track_ask_code_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="track_back"),
-    ]])
-
-def invite_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🎁 دریافت جایزه", callback_data="referral_claim_reward"),
-    ]])
-
-def referral_reward_select_kb() -> InlineKeyboardMarkup:
-    keyboard = []
-    for k in REFERRAL_REWARD_GIFTS:
-        g = GIFTS[k]
-        keyboard.append([InlineKeyboardButton(f"{g['emoji']} گیفت {g['name']}", callback_data=f"referral_reward_{k}")])
-    keyboard.append([InlineKeyboardButton("🔙 بازگشت", callback_data="referral_back")])
-    return InlineKeyboardMarkup(keyboard)
-
-def ask_referral_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👤 برای خودم", callback_data="referral_username_self")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="referral_reward_select_back")],
-    ])
-
-def confirm_referral_username_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ بله", callback_data="referral_confirm_yes"),
-        InlineKeyboardButton("❌ خیر", callback_data="referral_confirm_no"),
-    ]])
-
-def referral_reward_invoice_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("تأیید ✅", callback_data="referral_invoice_confirm")],
-        [InlineKeyboardButton("❌ کنسل", callback_data="referral_invoice_cancel")],
-    ])
-
-def admin_panel_kb() -> InlineKeyboardMarkup:
-    toggle_label = "🔴 خاموش کردن ربات" if BOT_ENABLED else "🟢 روشن کردن ربات"
-    ref_toggle_label = "🔴 غیرفعال‌سازی جایزه دعوت" if REFERRAL_POINTS_ENABLED else "🟢 فعال‌سازی جایزه دعوت"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(toggle_label, callback_data="admin_toggle_bot")],
-        [InlineKeyboardButton(ref_toggle_label, callback_data="admin_toggle_referral_points")],
-        [InlineKeyboardButton("📢 ارسال پیام به تمام کاربران", callback_data="admin_broadcast")],
-        [InlineKeyboardButton("👥 دیدن کاربران ربات", callback_data="admin_view_users")],
-        [InlineKeyboardButton("💰 تنظیم قیمت", callback_data="admin_price_menu")],
-        [InlineKeyboardButton("📈 تغییر درصد سود", callback_data="admin_profit_menu")],
-        [InlineKeyboardButton("📊 تنظیم سقف شارژ روزانه", callback_data="admin_daily_limit")],
-        [InlineKeyboardButton("🗑 ریست کامل داده‌های ربات", callback_data="admin_reset_confirm")],
-    ])
-
-def admin_reset_confirm_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ بله، همه چیز پاک بشه", callback_data="admin_reset_yes"),
-        InlineKeyboardButton("❌ نه، برگرد", callback_data="admin_panel_back"),
-    ]])
-
-def admin_back_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_panel_back"),
-    ]])
-
-def admin_broadcast_ask_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_panel_back"),
-    ]])
-
-def admin_broadcast_confirm_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("❌ نه", callback_data="admin_broadcast_no"),
-        InlineKeyboardButton("✅ بله", callback_data="admin_broadcast_yes"),
-    ]])
-
-def admin_price_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⭐️ استارز تلگرام", callback_data="admin_price_stars")],
-        [InlineKeyboardButton("💎 پرمیوم تلگرام", callback_data="admin_price_premium")],
-        [InlineKeyboardButton("💱 ارز تون", callback_data="admin_price_ton")],
-        [InlineKeyboardButton("🎀 گیفت استارز", callback_data="admin_price_giftstars")],
-        [InlineKeyboardButton("🖼 گیفت NFT", callback_data="admin_price_giftnft")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_panel_back")],
-    ])
-
-def admin_stars_price_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ تغییر قیمت", callback_data="admin_change_stars_price")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_price_menu_back")],
-    ])
-
-def admin_stars_price_ask_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_price_stars_back"),
-    ]])
-
-def admin_ton_price_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ تغییر قیمت", callback_data="admin_change_ton_price")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_price_menu_back")],
-    ])
-
-def admin_ton_price_ask_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_price_ton_back"),
-    ]])
-
-def admin_premium_price_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ تغییر قیمت", callback_data="admin_change_premium_price")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_price_menu_back")],
-    ])
-
-def admin_premium_plan_select_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("3 ماه", callback_data="admin_premium_plan_3"),
-            InlineKeyboardButton("6 ماه", callback_data="admin_premium_plan_6"),
-            InlineKeyboardButton("12 ماه", callback_data="admin_premium_plan_12"),
-        ],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_price_premium_back")],
-    ])
-
-def admin_premium_price_ask_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_premium_plan_select_back"),
-    ]])
-
-def admin_gift_price_list_kb() -> InlineKeyboardMarkup:
-    rows = []
-    keys = list(GIFTS.keys())
-    i = 0
-    while i < len(keys):
-        g = GIFTS[keys[i]]
-        label_a = f"{g['emoji']} {g['name']}"
-        if i + 1 < len(keys):
-            g2 = GIFTS[keys[i + 1]]
-            label_b = f"{g2['emoji']} {g2['name']}"
-            rows.append([
-                InlineKeyboardButton(label_a, callback_data=f"admin_gift_price_{keys[i]}"),
-                InlineKeyboardButton(label_b, callback_data=f"admin_gift_price_{keys[i+1]}"),
-            ])
-            i += 2
-        else:
-            rows.append([InlineKeyboardButton(label_a, callback_data=f"admin_gift_price_{keys[i]}")])
-            i += 1
-    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="admin_price_menu_back")])
-    return InlineKeyboardMarkup(rows)
-
-def admin_gift_price_detail_kb(key: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ تغییر قیمت", callback_data=f"admin_change_gift_price_{key}")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_gift_price_list_back")],
-    ])
-
-def admin_gift_price_ask_kb(key: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data=f"admin_gift_price_detail_back_{key}"),
-    ]])
-
-def admin_daily_limit_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ تنظیم سقف روزانه", callback_data="admin_change_daily_limit")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_panel_back")],
-    ])
-
-def admin_daily_limit_ask_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_daily_limit_back"),
-    ]])
-
-def admin_profit_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⭐️ استارز تلگرام", callback_data="admin_profit_stars")],
-        [InlineKeyboardButton("💱 ارز تون", callback_data="admin_profit_ton")],
-        [InlineKeyboardButton("🎀 گیفت استارز", callback_data="admin_profit_gift")],
-        [InlineKeyboardButton("💎 پرمیوم تلگرام", callback_data="admin_profit_premium")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_panel_back")],
-    ])
-
-def admin_profit_detail_kb(product: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ تنظیم سود", callback_data=f"admin_set_profit_{product}")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_profit_menu_back")],
-    ])
-
-def admin_profit_ask_kb(product: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 بازگشت", callback_data=f"admin_profit_{product}"),
-    ]])
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    context.user_data.clear()
-    user = update.effective_user
-    chat_id = update.effective_chat.id
-
-    if context.args:
-        payload = context.args[0]
-        if payload.startswith("ref_"):
-            try:
-                ref_id = int(payload[len("ref_"):])
-                if ref_id != user.id:
-                    PENDING_REFERRALS[user.id] = ref_id
-            except ValueError:
-                pass
-
-    if chat_id != ADMIN_CHAT_ID:
-        if not BOT_ENABLED:
-            await update.message.reply_text(BOT_OFF_TEXT)
-            return
-        if not await is_member(context, user.id):
-            await update.message.reply_text(JOIN_TEXT, reply_markup=join_kb())
-            return
-    USER_NAMES[user.id] = user.full_name or (f"@{user.username}" if user.username else "بدون نام")
-    await register_user_and_referral(user.id, context)
-    await update.message.reply_text(WELCOME_TEXT, reply_markup=main_kb(chat_id == ADMIN_CHAT_ID))
-
-async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = update.message.text
-    user = update.effective_user
-    chat_id = update.effective_chat.id
-    state = context.user_data.get("state")
-
-    
-    if chat_id == ADMIN_CHAT_ID and chat_id in ADMIN_WAITING_REJECT:
-        req_id = ADMIN_WAITING_REJECT.pop(chat_id)
-        req = TOPUP_REQUESTS.pop(req_id, None)
-        if req:
-            refund_daily_limit(req["user_id"], req["amount"])
-            try:
-                await context.bot.send_message(req["chat_id"], rejected_text(text))
-            except Exception:
-                logging.exception("خطا در ارسال پیام رد به کاربر")
-        await update.message.reply_text("دلیل رد برای کاربر ارسال شد.")
-        save_data()
-        return
-
-    
-    if chat_id == ADMIN_CHAT_ID and chat_id in ADMIN_WAITING_SUPPORT_REPLY:
-        ticket_id = ADMIN_WAITING_SUPPORT_REPLY.pop(chat_id)
-        ticket = SUPPORT_TICKETS.pop(ticket_id, None)
-        if ticket:
-            try:
-                await context.bot.send_message(
-                    ticket["chat_id"],
-                    f"📩 پاسخ پشتیبانی:\n\n{text}",
-                    reply_to_message_id=ticket["message_id"],
-                )
-            except Exception:
-                logging.exception("خطا در ارسال پاسخ پشتیبانی به کاربر")
-        await update.message.reply_text("پاسخ شما برای کاربر ارسال شد.")
-        return
-
-    
-    if chat_id != ADMIN_CHAT_ID and not BOT_ENABLED:
-        await update.message.reply_text(BOT_OFF_TEXT)
-        return
-
-    
-    if chat_id != ADMIN_CHAT_ID and not await is_member(context, user.id):
-        context.user_data.clear()
-        await update.message.reply_text(JOIN_TEXT, reply_markup=join_kb())
-        return
-
-    USER_NAMES[user.id] = user.full_name or (f"@{user.username}" if user.username else "بدون نام")
-    await register_user_and_referral(user.id, context)  
-
-    
-    if chat_id == ADMIN_CHAT_ID:
-        if state == "admin_awaiting_broadcast_text":
-            context.user_data["broadcast_text"] = text
-            context.user_data["state"] = None
-            await update.message.reply_text(
-                broadcast_confirm_text(text), reply_markup=admin_broadcast_confirm_kb()
-            )
-            return
-
-        if state == "admin_awaiting_stars_price":
-            raw = text.replace(",", "").strip()
-            if not raw.isdigit():
-                await update.message.reply_text(
-                    "لطفا فقط عدد وارد کن.", reply_markup=admin_stars_price_ask_kb()
-                )
-                return
-            global STARS_PRICE
-            STARS_PRICE = int(raw)
-            context.user_data["state"] = None
-            save_data()
-            await update.message.reply_text(
-                admin_stars_price_text(), reply_markup=admin_stars_price_kb()
-            )
-            return
-
-        if state == "admin_awaiting_ton_price":
-            raw = text.replace(",", "").strip()
-            if not raw.isdigit():
-                await update.message.reply_text(
-                    "لطفا فقط عدد وارد کن.", reply_markup=admin_ton_price_ask_kb()
-                )
-                return
-            global TON_PRICE
-            TON_PRICE = round(int(raw) / MIN_TON)
-            context.user_data["state"] = None
-            save_data()
-            await update.message.reply_text(
-                admin_ton_price_text(), reply_markup=admin_ton_price_kb()
-            )
-            return
-
-        if state and state.startswith("admin_awaiting_premium_price_"):
-            plan = state[len("admin_awaiting_premium_price_"):]
-            raw = text.replace(",", "").strip()
-            if not raw.isdigit():
-                await update.message.reply_text(
-                    "لطفا فقط عدد وارد کن.", reply_markup=admin_premium_price_ask_kb()
-                )
-                return
-            PREMIUM_PRICES[plan] = int(raw)
-            context.user_data["state"] = None
-            save_data()
-            await update.message.reply_text(
-                admin_premium_price_text(), reply_markup=admin_premium_price_kb()
-            )
-            return
-
-        if state and state.startswith("admin_awaiting_gift_price_"):
-            key = state[len("admin_awaiting_gift_price_"):]
-            raw = text.replace(",", "").strip()
-            if not raw.isdigit():
-                await update.message.reply_text(
-                    "لطفا فقط عدد وارد کن.", reply_markup=admin_gift_price_ask_kb(key)
-                )
-                return
-            GIFTS[key]["price"] = int(raw)
-            context.user_data["state"] = None
-            save_data()
-            await update.message.reply_text(
-                admin_gift_price_detail_text(key), reply_markup=admin_gift_price_detail_kb(key)
-            )
-            return
-
-        if state == "admin_awaiting_daily_limit":
-            raw = text.replace(",", "").strip()
-            if not raw.isdigit() or int(raw) <= 0:
-                await update.message.reply_text(
-                    "لطفا فقط یک عدد مثبت وارد کن.", reply_markup=admin_daily_limit_ask_kb()
-                )
-                return
-            global DAILY_LIMIT
-            DAILY_LIMIT = int(raw)
-            context.user_data["state"] = None
-            save_data()
-            await update.message.reply_text(
-                admin_daily_limit_text(), reply_markup=admin_daily_limit_kb()
-            )
-            return
-
-        if state and state.startswith("admin_awaiting_profit_"):
-            product = state[len("admin_awaiting_profit_"):]
-            raw = text.replace(",", "").replace("%", "").strip()
-            if not raw.replace(".", "").isdigit() or float(raw) < 0:
-                await update.message.reply_text(
-                    "لطفا فقط یک عدد مثبت وارد کن (مثال: 10).",
-                    reply_markup=admin_profit_ask_kb(product),
-                )
-                return
-            PROFIT_PERCENT[product] = round(float(raw), 2)
-            recalc_prices()
-            context.user_data["state"] = None
-            save_data()
-            text_fn = {
-                "stars": admin_profit_stars_text,
-                "ton": admin_profit_ton_text,
-                "gift": admin_profit_gift_text,
-                "premium": admin_profit_premium_text,
-            }.get(product, admin_profit_stars_text)
-            await update.message.reply_text(text_fn(), reply_markup=admin_profit_detail_kb(product))
-            return
-
-    
-    if state == "awaiting_username":
-        username = text.strip()
-        if not username.startswith("@"):
-            username = "@" + username
-        context.user_data.setdefault("pending_premium", {})["username"] = username
-        context.user_data["state"] = None
-        await update.message.reply_text(
-            confirm_username_text(username), reply_markup=confirm_username_kb()
-        )
-        return
-
-    if state == "awaiting_topup_amount":
-        raw = text.replace(",", "").replace(" ", "")
-        if not raw.isdigit():
-            await update.message.reply_text("لطفا فقط عدد مبلغ رو بفرست. مثال: 40000")
-            return
-        amount = int(raw)
-        remaining = get_daily_remaining(user.id)
-        if amount > remaining:
-            await update.message.reply_text(
-                daily_limit_exceeded_text(remaining), reply_markup=toman_kb()
-            )
-            return
-        use_daily_limit(user.id, amount)
-        context.user_data["pending_topup"] = {"amount": amount}
-        context.user_data["state"] = None
-        await update.message.reply_text(
-            card_details_text(amount), reply_markup=card_details_kb(), parse_mode="HTML"
-        )
-        return
-
-    if state == "awaiting_receipt_photo":
-        await update.message.reply_text("لطفا رسید پرداخت رو به صورت عکس ارسال کن 📷")
-        return
-
-    if state == "awaiting_stars_amount":
-        raw = text.replace(",", "").strip()
-        if not raw.isdigit():
-            await update.message.reply_text(
-                "لطفا فقط عدد وارد کن. مثال: 100",
-                reply_markup=stars_min_error_kb(),
-            )
-            return
-        count = int(raw)
-        if count < STARS_MIN:
-            await update.message.reply_text(
-                STARS_MIN_ERROR_TEXT,
-                reply_markup=stars_min_error_kb(),
-            )
-            return
-        context.user_data["pending_stars"] = {"count": count}
-        context.user_data["state"] = "awaiting_stars_username"
-        await update.message.reply_text(ASK_USERNAME_TEXT, reply_markup=ask_stars_username_kb())
-        return
-
-    if state == "awaiting_stars_username":
-        username = text.strip()
-        if not username.startswith("@"):
-            username = "@" + username
-        context.user_data["pending_stars"]["username"] = username
-        context.user_data["state"] = None
-        await update.message.reply_text(
-            confirm_username_text(username), reply_markup=confirm_stars_username_kb()
-        )
-        return
-
-    if state == "awaiting_gift_username":
-        username = text.strip()
-        if not username.startswith("@"):
-            username = "@" + username
-        context.user_data["pending_gift"]["username"] = username
-        context.user_data["state"] = None
-        await update.message.reply_text(
-            confirm_username_text(username), reply_markup=confirm_gift_username_kb()
-        )
-        return
-
-    if state == "awaiting_gift_comment":
-        comment = text.strip()
-        g = context.user_data["pending_gift"]
-        g["comment"] = comment
-        context.user_data["state"] = None
-        key = g["key"]
-        price = g.get("price", GIFTS[key]["price"])
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(g, user.id)
-        await update.message.reply_text(
-            gift_invoice_text(key, g["username"], g["hidden"], comment, price, disc, final),
-            reply_markup=gift_invoice_kb(g["hidden"], True, g.get("discount_applied", False)),
-        )
-        return
-
-    if state == "awaiting_referral_username":
-        username = text.strip()
-        if not username.startswith("@"):
-            username = "@" + username
-        context.user_data["pending_referral_reward"]["username"] = username
-        context.user_data["state"] = None
-        await update.message.reply_text(
-            confirm_username_text(username), reply_markup=confirm_referral_username_kb()
-        )
-        return
-
-    if state == "awaiting_ton_amount":
-        raw = text.replace(",", "").strip()
-        try:
-            amount = float(raw)
-        except ValueError:
-            await update.message.reply_text(f"لطفا عدد وارد کن. مثال: 0.5 یا 2")
-            return
-        if amount < MIN_TON:
-            await update.message.reply_text(f"حداقل سفارش {MIN_TON} TON است.")
-            return
-        context.user_data["pending_ton"] = {"amount": amount}
-        context.user_data["state"] = "awaiting_ton_wallet"
-        await update.message.reply_text(TON_WALLET_TEXT, reply_markup=ton_wallet_back_kb())
-        return
-
-    if state == "awaiting_ton_wallet":
-        wallet = text.strip()
-        if not (wallet.startswith("UQ") or wallet.startswith("EQ")) or len(wallet) < 40:
-            await update.message.reply_text(
-                "آدرس ولت نامعتبر به نظر می‌رسد.\n"
-                "آدرس باید با UQ یا EQ شروع شود و کامل باشد."
-            )
-            return
-        context.user_data["pending_ton"]["wallet"] = wallet
-        context.user_data["state"] = None
-        await update.message.reply_text(TON_MEMO_QUESTION_TEXT, reply_markup=ton_memo_kb())
-        return
-
-    if state == "awaiting_ton_memo":
-        memo = text.strip()
-        ton = context.user_data["pending_ton"]
-        ton["memo"] = memo
-        ton["price"] = int(ton["amount"] * TON_PRICE)
-        ton["discount_applied"] = False
-        context.user_data["state"] = None
-        price = ton["price"]
-        disc = get_user(user.id)["discount_balance"]
-        await update.message.reply_text(
-            ton_invoice_text(ton["amount"], ton["wallet"], memo, price, disc, price),
-            reply_markup=ton_invoice_kb(False),
-        )
-        return
-
-    if state == "awaiting_support_message":
-        ticket_id = new_req_id()
-        SUPPORT_TICKETS[ticket_id] = {
-            "user_id": user.id,
-            "chat_id": chat_id,
-            "message_id": update.message.message_id,
-        }
-        await update.message.reply_text(SUPPORT_SENT_CONFIRM_TEXT, reply_markup=main_kb(chat_id == ADMIN_CHAT_ID))
-        context.user_data["state"] = None
-        if ADMIN_CHAT_ID:
-            try:
-                await context.bot.send_message(
-                    ADMIN_CHAT_ID,
-                    admin_support_text(user, text),
-                    reply_markup=admin_support_kb(ticket_id),
-                )
-            except Exception:
-                logging.exception("خطا در ارسال پیام پشتیبانی به ادمین")
-        return
-
-    if state == "awaiting_tracking_code":
-        code = text.strip()
-        order = ORDERS.get(code)
-        if not order:
-            await update.message.reply_text(TRACK_NOT_FOUND_TEXT, reply_markup=track_ask_code_kb())
-            return
-        context.user_data["state"] = None
-        await update.message.reply_text(order_status_text(order))
-        return
-
-    
-    if text == "🛒 خرید محصول":
-        await update.message.reply_text(PRODUCT_TEXT, reply_markup=product_kb())
-        return
-
-    if text == "👛 شارژ موجودی":
-        balance = get_user(user.id)["balance"]
-        remaining = get_daily_remaining(user.id)
-        await update.message.reply_text(wallet_text(balance, remaining), reply_markup=wallet_kb())
-        return
-
-    if text == "👤 حساب کاربری":
-        await update.message.reply_text(account_text(user), parse_mode="HTML")
-        return
-
-    if text == "🔗 لینک دعوت من":
-        await update.message.reply_text(referral_text(user), reply_markup=invite_kb())
-        return
-
-    if text == "📞 پشتیبانی":
-        await update.message.reply_text(SUPPORT_TEXT, reply_markup=support_kb())
-        return
-
-    if text == "📋 پیگیری سفارش":
-        await update.message.reply_text(TRACK_TEXT, reply_markup=track_kb())
-        return
-
-    if text == "🔽 چطور میتوانم اعتماد کنم؟":
-        await update.message.reply_text(TRUST_TEXT)
-        return
-
-    if text == "🛠 پنل ادمین" and chat_id == ADMIN_CHAT_ID:
-        await update.message.reply_text(admin_panel_text(), reply_markup=admin_panel_kb())
-        return
-
-    reply = MAIN_PLACEHOLDER.get(text, "این بخش هنوز تکمیل نشده.")
-    await update.message.reply_text(reply)
-
-async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if context.user_data.get("state") != "awaiting_receipt_photo":
-        return
-    user = update.effective_user
-    pending = context.user_data.get("pending_topup")
-    if not pending:
-        await update.message.reply_text("درخواست شارژ پیدا نشد، لطفا دوباره شروع کن.")
-        context.user_data["state"] = None
-        return
-
-    amount = pending["amount"]
-    req_id = new_req_id()
-    TOPUP_REQUESTS[req_id] = {
-        "user_id": user.id,
-        "chat_id": update.effective_chat.id,
-        "amount": amount,
-    }
-
-    if ADMIN_CHAT_ID:
-        try:
-            await context.bot.send_photo(
-                ADMIN_CHAT_ID,
-                update.message.photo[-1].file_id,
-                caption=admin_topup_caption(user, amount, req_id),
-                reply_markup=admin_topup_kb(req_id),
-            )
-        except Exception:
-            logging.exception("خطا در ارسال رسید به ادمین")
-
-    context.user_data["state"] = None
-    context.user_data["pending_topup"] = None
-    await update.message.reply_text(RECEIPT_SENT_TEXT)
-
-async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    global BOT_ENABLED
-    global REFERRAL_POINTS_ENABLED
-    global DAILY_LIMIT
-    query = update.callback_query
-    data = query.data
-    user = update.effective_user
-    chat_id = update.effective_chat.id
-    await query.answer()
-
-    
-    if data == "check_membership":
-        if await is_member(context, user.id):
-            USER_NAMES[user.id] = user.full_name or (f"@{user.username}" if user.username else "بدون نام")
-            await register_user_and_referral(user.id, context)
-            await query.edit_message_text(JOIN_CONFIRMED_TEXT)
-            await context.bot.send_message(chat_id, WELCOME_TEXT, reply_markup=main_kb(chat_id == ADMIN_CHAT_ID))
-        else:
-            await query.answer(
-                "هنوز در کانال عضو نشدید! لطفا ابتدا عضو شوید سپس دوباره امتحان کنید.",
-                show_alert=True,
-            )
-        return
-
-    if chat_id != ADMIN_CHAT_ID:
-        if not BOT_ENABLED:
-            await query.answer(BOT_OFF_TEXT, show_alert=True)
-            return
-        if not await is_member(context, user.id):
-            context.user_data.clear()
-            await query.edit_message_text(JOIN_TEXT, reply_markup=join_kb())
-            return
-
-    USER_NAMES[user.id] = user.full_name or (f"@{user.username}" if user.username else "بدون نام")
-    await register_user_and_referral(user.id, context)  
-
-    if data.startswith("admin_") and chat_id != ADMIN_CHAT_ID:
-        return
-
-    
-    if data == "back_to_welcome":
-        context.user_data.clear()
-        await query.edit_message_text(WELCOME_TEXT)
-        return
-
-    if data == "back_to_products":
-        context.user_data["state"] = None
-        await query.edit_message_text(PRODUCT_TEXT, reply_markup=product_kb())
-        return
-
-    
-    
-    if data == "product_gift_stars":
-        await query.edit_message_text(GIFT_LIST_TEXT, reply_markup=gift_list_kb())
-        return
-
-    if data == "gift_back_to_list":
-        context.user_data["state"] = None
-        await query.edit_message_text(GIFT_LIST_TEXT, reply_markup=gift_list_kb())
-        return
-
-    if data.startswith("gift_select_"):
-        key = data[len("gift_select_"):]
-        if key not in GIFTS:
-            return
-        context.user_data["pending_gift"] = {
-            "key": key,
-            "username": None,
-            "hidden": True,
-            "comment": None,
-        }
-        context.user_data["state"] = "awaiting_gift_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_gift_username_kb())
-        return
-
-    if data == "gift_username_self":
-        if user.username:
-            username = "@" + user.username
-            context.user_data["pending_gift"]["username"] = username
-            context.user_data["state"] = None
-            await query.edit_message_text(
-                confirm_username_text(username), reply_markup=confirm_gift_username_kb()
-            )
-        else:
-            context.user_data["state"] = "awaiting_gift_username"
-            await query.edit_message_text(
-                "شما در تلگرام یوزرنیم ندارید.\n"
-                "لطفا یوزرنیم شخص مورد نظر را با @ ارسال کنید.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔙 بازگشت", callback_data="gift_back_to_list"),
-                ]]),
-            )
-        return
-
-    if data == "gift_confirm_no":
-        context.user_data["state"] = "awaiting_gift_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_gift_username_kb())
-        return
-
-    if data == "gift_confirm_yes":
-        g = context.user_data.get("pending_gift", {})
-        key = g.get("key", "")
-        username = g.get("username", "-")
-        g["price"] = GIFTS[key]["price"]
-        g["discount_applied"] = False
-        price = g["price"]
-        disc = get_user(user.id)["discount_balance"]
-        await query.edit_message_text(
-            gift_invoice_text(key, username, True, None, price, disc, price),
-            reply_markup=gift_invoice_kb(True, False, False),
-        )
-        return
-
-    if data == "gift_toggle_hide":
-        g = context.user_data.get("pending_gift", {})
-        g["hidden"] = not g.get("hidden", True)
-        key = g["key"]
-        username = g["username"]
-        comment = g.get("comment")
-        price = g.get("price", GIFTS[key]["price"])
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(g, user.id)
-        await query.edit_message_text(
-            gift_invoice_text(key, username, g["hidden"], comment, price, disc, final),
-            reply_markup=gift_invoice_kb(g["hidden"], bool(comment), g.get("discount_applied", False)),
-        )
-        return
-
-    if data == "gift_comment_type":
-        await query.edit_message_text(
-            GIFT_COMMENT_TYPE_TEXT, reply_markup=gift_comment_type_kb()
-        )
-        return
-
-    if data == "gift_comment_back_to_invoice":
-        g = context.user_data.get("pending_gift", {})
-        key = g["key"]
-        username = g["username"]
-        comment = g.get("comment")
-        price = g.get("price", GIFTS[key]["price"])
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(g, user.id)
-        await query.edit_message_text(
-            gift_invoice_text(key, username, g["hidden"], comment, price, disc, final),
-            reply_markup=gift_invoice_kb(g["hidden"], bool(comment), g.get("discount_applied", False)),
-        )
-        return
-
-    if data == "gift_comment_free":
-        context.user_data["state"] = "awaiting_gift_comment"
-        await query.edit_message_text(
-            GIFT_COMMENT_INPUT_TEXT, reply_markup=gift_comment_input_kb()
-        )
-        return
-
-    if data == "gift_comment_input_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(
-            GIFT_COMMENT_TYPE_TEXT, reply_markup=gift_comment_type_kb()
-        )
-        return
-
-    if data == "gift_del_comment":
-        g = context.user_data.get("pending_gift", {})
-        g["comment"] = None
-        key = g["key"]
-        username = g["username"]
-        price = g.get("price", GIFTS[key]["price"])
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(g, user.id)
-        await query.edit_message_text(
-            gift_invoice_text(key, username, g["hidden"], None, price, disc, final),
-            reply_markup=gift_invoice_kb(g["hidden"], False, g.get("discount_applied", False)),
-        )
-        return
-
-    if data == "gift_invoice_discount":
-        g = context.user_data.get("pending_gift", {})
-        g["discount_applied"] = not g.get("discount_applied", False)
-        key = g["key"]
-        username = g["username"]
-        comment = g.get("comment")
-        price = g.get("price", GIFTS[key]["price"])
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(g, user.id)
-        await query.edit_message_text(
-            gift_invoice_text(key, username, g["hidden"], comment, price, disc, final),
-            reply_markup=gift_invoice_kb(g["hidden"], bool(comment), g["discount_applied"]),
-        )
-        return
-
-    if data == "gift_invoice_cancel":
-        context.user_data["pending_gift"] = None
-        context.user_data["state"] = None
-        await query.edit_message_text(CANCELLED_TEXT)
-        return
-
-    if data == "gift_invoice_confirm":
-        g = context.user_data.get("pending_gift", {})
-        key = g.get("key", "")
-        username = g.get("username", "-")
-        hidden = g.get("hidden", True)
-        comment = g.get("comment")
-        price = g.get("price", GIFTS[key]["price"])
-        final = compute_final_price(g, user.id)
-        u = get_user(user.id)
-        if u["balance"] >= final:
-            u["balance"] -= final
-            consume_discount_if_applied(g, user.id)
-            apply_referral_commission(user.id, final)
-            order_id = new_id()
-            u["orders"].append(
-                f"🎁 خرید {gift_label(key)} - به مبلغ {fmt(final)} تومان"
-            )
-            u["orders"] = u["orders"][-50:]
-            context.user_data["pending_gift"] = None
-            ORDERS[order_id] = {
-                "type": "gift",
-                "chat_id": update.effective_chat.id,
-                "user_id": user.id,
-                "buyer_name": user.full_name,
-                "key": key,
-                "username": username,
-                "price": final,
-                "status": "pending",
-                "created_at": persian_now_str(),
-            }
-            save_data()
-            await query.edit_message_text(gift_success_text(key, username, final, order_id))
-            if ADMIN_CHAT_ID:
-                try:
-                    await context.bot.send_message(
-                        ADMIN_CHAT_ID,
-                        admin_gift_text(user, key, username, hidden, comment, final, order_id),
-                        reply_markup=admin_order_kb(order_id),
-                        parse_mode="HTML",
-                    )
-                except Exception:
-                    logging.exception("خطا در ارسال سفارش گیفت به ادمین")
-        else:
-            shortfall = final - u["balance"]
-            context.user_data["topup_origin"] = "invoice"
-            context.user_data["last_invoice_shortfall_price"] = final
-            await query.edit_message_text(insufficient_text(shortfall), reply_markup=insufficient_kb())
-        return
-
-    
-    if data == "product_premium":
-        await query.edit_message_text(PREMIUM_TEXT, reply_markup=premium_kb())
-        return
-
-    if data in ("premium_3", "premium_6", "premium_12"):
-        plan = data.split("_")[1]
-        context.user_data["pending_premium"] = {
-            "plan": plan,
-            "price": PREMIUM_PRICES[plan],
-        }
-        context.user_data["state"] = "awaiting_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_username_kb())
-        return
-
-    if data == "back_to_premium":
-        context.user_data["state"] = None
-        await query.edit_message_text(PREMIUM_TEXT, reply_markup=premium_kb())
-        return
-
-    if data == "username_self":
-        if user.username:
-            username = "@" + user.username
-            context.user_data.setdefault("pending_premium", {})["username"] = username
-            context.user_data["state"] = None
-            await query.edit_message_text(
-                confirm_username_text(username), reply_markup=confirm_username_kb()
-            )
-        else:
-            context.user_data["state"] = "awaiting_username"
-            await query.edit_message_text(
-                "شما در تلگرام یوزرنیم ندارید.\n"
-                "لطفا یوزرنیم شخص مورد نظر را با @ ارسال کنید.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_ask_username"),
-                ]]),
-            )
-        return
-
-    if data == "back_to_ask_username":
-        context.user_data["state"] = "awaiting_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_username_kb())
-        return
-
-    if data == "confirm_no":
-        context.user_data["state"] = "awaiting_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_username_kb())
-        return
-
-    if data == "confirm_yes":
-        order = context.user_data.get("pending_premium", {})
-        order["discount_applied"] = False
-        plan = order.get("plan", "?")
-        price = order.get("price", 0)
-        username = order.get("username", "-")
-        disc = get_user(user.id)["discount_balance"]
-        await query.edit_message_text(
-            premium_invoice_text(plan, price, username, disc, price),
-            reply_markup=invoice_kb(False),
-        )
-        return
-
-    if data == "invoice_discount":
-        order = context.user_data.get("pending_premium", {})
-        order["discount_applied"] = not order.get("discount_applied", False)
-        plan = order.get("plan", "?")
-        price = order.get("price", 0)
-        username = order.get("username", "-")
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(order, user.id)
-        await query.edit_message_text(
-            premium_invoice_text(plan, price, username, disc, final),
-            reply_markup=invoice_kb(order["discount_applied"]),
-        )
-        return
-
-    if data == "invoice_cancel":
-        context.user_data["pending_premium"] = None
-        context.user_data["state"] = None
-        await query.edit_message_text(CANCELLED_TEXT)
-        return
-
-    if data == "invoice_confirm":
-        order = context.user_data.get("pending_premium", {})
-        plan = order.get("plan", "?")
-        price = order.get("price", 0)
-        username = order.get("username", "-")
-        final = compute_final_price(order, user.id)
-        u = get_user(user.id)
-        if u["balance"] >= final:
-            u["balance"] -= final
-            consume_discount_if_applied(order, user.id)
-            apply_referral_commission(user.id, final)
-            order_id = new_id()
-            u["orders"].append(
-                f"💎 پرمیوم {plan} ماهه - به مبلغ {fmt(final)} تومان"
-            )
-            u["orders"] = u["orders"][-50:]
-            context.user_data["pending_premium"] = None
-            
-            ORDERS[order_id] = {
-                "type": "premium",
-                "chat_id": update.effective_chat.id,
-                "user_id": user.id,
-                "buyer_name": user.full_name,
-                "plan": plan,
-                "username": username,
-                "price": final,
-                "status": "pending",
-                "created_at": persian_now_str(),
-            }
-            save_data()
-            await query.edit_message_text(premium_success_text(plan, username, final, order_id))
-            if ADMIN_CHAT_ID:
-                try:
-                    await context.bot.send_message(
-                        ADMIN_CHAT_ID,
-                        admin_premium_text(user, plan, username, final, order_id),
-                        reply_markup=admin_order_kb(order_id),
-                    )
-                except Exception:
-                    logging.exception("خطا در ارسال سفارش پرمیوم به ادمین")
-        else:
-            shortfall = final - u["balance"]
-            context.user_data["topup_origin"] = "invoice"
-            context.user_data["last_invoice_shortfall_price"] = final
-            await query.edit_message_text(
-                insufficient_text(shortfall), reply_markup=insufficient_kb()
-            )
-        return
-
-    
-    if data == "wallet_increase":
-        await query.edit_message_text(WALLET_INCREASE_TEXT, reply_markup=wallet_increase_kb())
-        return
-
-    if data == "wallet_back":
-        balance = get_user(user.id)["balance"]
-        remaining = get_daily_remaining(user.id)
-        await query.edit_message_text(wallet_text(balance, remaining), reply_markup=wallet_kb())
-        return
-
-    if data in ("topup_from_invoice", "topup_from_wallet"):
-        context.user_data["topup_origin"] = "invoice" if data == "topup_from_invoice" else "wallet"
-        context.user_data["state"] = "awaiting_topup_amount"
-        remaining = get_daily_remaining(user.id)
-        await query.edit_message_text(toman_payment_text(remaining), reply_markup=toman_kb())
-        return
-
-    if data == "topup_back":
-        context.user_data["state"] = None
-        origin = context.user_data.get("topup_origin")
-        if origin == "invoice":
-            price = context.user_data.get("last_invoice_shortfall_price", 0)
-            shortfall = max(price - get_user(user.id)["balance"], 0)
-            await query.edit_message_text(insufficient_text(shortfall), reply_markup=insufficient_kb())
-        else:
-            await query.edit_message_text(WALLET_INCREASE_TEXT, reply_markup=wallet_increase_kb())
-        return
-
-    if data == "card_back":
-        context.user_data["state"] = "awaiting_topup_amount"
-        remaining = get_daily_remaining(user.id)
-        await query.edit_message_text(toman_payment_text(remaining), reply_markup=toman_kb())
-        return
-
-    if data == "send_receipt":
-        context.user_data["state"] = "awaiting_receipt_photo"
-        await query.edit_message_text(RECEIPT_PROMPT_TEXT, reply_markup=receipt_prompt_kb())
-        return
-
-    if data == "receipt_back":
-        pending = context.user_data.get("pending_topup") or {}
-        amount = pending.get("amount", 0)
-        context.user_data["state"] = None
-        await query.edit_message_text(
-            card_details_text(amount), reply_markup=card_details_kb(), parse_mode="HTML"
-        )
-        return
-
-    
-    if data.startswith("topup_approve_") or data.startswith("topup_reject_"):
-        req_id = data.split("_", 2)[2]
-        req = TOPUP_REQUESTS.get(req_id)
-        if not req:
-            await query.edit_message_caption(caption="این درخواست قبلا پردازش شده.")
-            return
-        if data.startswith("topup_approve_"):
-            u = get_user(req["user_id"])
-            u["balance"] += req["amount"]
-            TOPUP_REQUESTS.pop(req_id, None)
-            save_data()
-            old_cap = query.message.caption or ""
-            await query.edit_message_caption(caption=old_cap + "\n\n✅ تایید شد")
-            try:
-                await context.bot.send_message(
-                    req["chat_id"],
-                    approved_text(u["balance"]),
-                    reply_markup=buy_product_kb(),
-                )
-            except Exception:
-                logging.exception("خطا در ارسال تایید به کاربر")
-        else:
-            ADMIN_WAITING_REJECT[update.effective_chat.id] = req_id
-            old_cap = query.message.caption or ""
-            await query.edit_message_caption(caption=old_cap + "\n\n⏳ در انتظار دلیل رد...")
-            await context.bot.send_message(
-                update.effective_chat.id,
-                "لطفا دلیل رد را در یک پیام بفرست تا برای کاربر ارسال شود."
-            )
-        return
-
-    
-    if data.startswith("order_done_"):
-        order_id = data[len("order_done_"):]
-        order = ORDERS.get(order_id)
-        if not order or order.get("status") == "done":
-            await query.edit_message_text((query.message.text or "") + "\n\n✅ قبلاً پردازش شده")
-            return
-        order["status"] = "done"
-        save_data()
-        
-        await query.edit_message_text(
-            (query.message.text or "") + "\n\n✅ انجام شد"
-        )
-        
-        try:
-            if order["type"] == "premium":
-                msg = premium_done_text(
-                    order["plan"], order["username"], order["price"], order_id
-                )
-            elif order["type"] == "ton":
-                msg = ton_done_text(
-                    order["amount"], order["wallet"], order["price"], order_id
-                )
-            elif order["type"] == "stars":
-                msg = stars_done_text(
-                    order["count"], order["username"], order["price"], order_id
-                )
-            elif order["type"] == "referral_reward":
-                msg = referral_reward_done_text(
-                    order["key"], order["username"], order_id
-                )
-            else:  
-                msg = gift_done_text(
-                    order["key"], order["username"], order["price"], order_id
-                )
-            await context.bot.send_message(
-                order["chat_id"], msg, reply_markup=buy_product_kb()
-            )
-        except Exception:
-            logging.exception("خطا در ارسال پیام انجام سفارش به کاربر")
-
-        
-        try:
-            buyer_name = order.get("buyer_name") or "کاربر"
-            await context.bot.send_message(
-                f"@{REPORTS_CHANNEL}",
-                report_text(buyer_name, order),
-                reply_markup=report_kb(),
-            )
-        except Exception:
-            logging.exception("خطا در ارسال گزارش به کانال (احتمالا ربات ادمین کانال نیست)")
-        return
-
-    
-    if data == "track_have_code":
-        context.user_data["state"] = "awaiting_tracking_code"
-        await query.edit_message_text(TRACK_ASK_CODE_TEXT, reply_markup=track_ask_code_kb())
-        return
-
-    if data == "track_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(TRACK_TEXT, reply_markup=track_kb())
-        return
-
-    
-    if data == "referral_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(referral_text(user), reply_markup=invite_kb())
-        return
-
-    if data == "referral_claim_reward":
-        if not REFERRAL_POINTS_ENABLED:
-            await query.answer(
-                "❌ سیستم جایزه دعوت در حال حاضر توسط مدیریت غیرفعال شده است.",
-                show_alert=True,
-            )
-            return
-        if get_user(user.id)["score"] < REFERRAL_POINTS_REQUIRED:
-            await query.answer(
-                f"هنوز امتیاز کافی نداری! برای دریافت جایزه به {REFERRAL_POINTS_REQUIRED} امتیاز رفرال نیاز داری.",
-                show_alert=True,
-            )
-            return
-        await query.edit_message_text(
-            referral_reward_select_text(), reply_markup=referral_reward_select_kb()
-        )
-        return
-
-    if data == "referral_reward_select_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(
-            referral_reward_select_text(), reply_markup=referral_reward_select_kb()
-        )
-        return
-
-    if data.startswith("referral_reward_") and data[len("referral_reward_"):] in REFERRAL_REWARD_GIFTS:
-        key = data[len("referral_reward_"):]
-        context.user_data["pending_referral_reward"] = {"key": key, "username": None}
-        context.user_data["state"] = "awaiting_referral_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_referral_username_kb())
-        return
-
-    if data == "referral_username_self":
-        if user.username:
-            username = "@" + user.username
-            context.user_data["pending_referral_reward"]["username"] = username
-            context.user_data["state"] = None
-            await query.edit_message_text(
-                confirm_username_text(username), reply_markup=confirm_referral_username_kb()
-            )
-        else:
-            context.user_data["state"] = "awaiting_referral_username"
-            await query.edit_message_text(
-                "شما در تلگرام یوزرنیم ندارید.\n"
-                "لطفا یوزرنیم شخص مورد نظر را با @ ارسال کنید.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔙 بازگشت", callback_data="referral_reward_select_back"),
-                ]]),
-            )
-        return
-
-    if data == "referral_confirm_no":
-        context.user_data["state"] = "awaiting_referral_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_referral_username_kb())
-        return
-
-    if data == "referral_confirm_yes":
-        r = context.user_data.get("pending_referral_reward", {})
-        key = r.get("key", "")
-        username = r.get("username", "-")
-        await query.edit_message_text(
-            referral_reward_invoice_text(key, username), reply_markup=referral_reward_invoice_kb()
-        )
-        return
-
-    if data == "referral_invoice_cancel":
-        context.user_data["pending_referral_reward"] = None
-        context.user_data["state"] = None
-        await query.edit_message_text(CANCELLED_TEXT)
-        return
-
-    if data == "referral_invoice_confirm":
-        r = context.user_data.get("pending_referral_reward", {})
-        key = r.get("key", "")
-        username = r.get("username", "-")
-        u = get_user(user.id)
-        if not REFERRAL_POINTS_ENABLED:
-            context.user_data["pending_referral_reward"] = None
-            context.user_data["state"] = None
-            await query.answer(
-                "❌ سیستم جایزه دعوت در حال حاضر توسط مدیریت غیرفعال شده است.",
-                show_alert=True,
-            )
-            await query.edit_message_text(referral_text(user), reply_markup=invite_kb())
-            return
-        if u["score"] < REFERRAL_POINTS_REQUIRED:
-            context.user_data["pending_referral_reward"] = None
-            context.user_data["state"] = None
-            await query.edit_message_text(
-                "❌ امتیاز رفرال شما کافی نیست.", reply_markup=invite_kb()
-            )
-            return
-        u["score"] -= REFERRAL_POINTS_REQUIRED
-        order_id = new_id()
-        u["orders"].append(f"🎁 جایزه رفرال - {gift_label(key)} - رایگان")
-        u["orders"] = u["orders"][-50:]
-        context.user_data["pending_referral_reward"] = None
-        ORDERS[order_id] = {
-            "type": "referral_reward",
-            "chat_id": update.effective_chat.id,
-            "user_id": user.id,
-            "buyer_name": user.full_name,
-            "key": key,
-            "username": username,
-            "price": 0,
-            "status": "pending",
-            "created_at": persian_now_str(),
-        }
-        save_data()
-        await query.edit_message_text(referral_reward_success_text(key, username, order_id))
-        if ADMIN_CHAT_ID:
-            try:
-                await context.bot.send_message(
-                    ADMIN_CHAT_ID,
-                    admin_referral_reward_text(user, key, username, order_id),
-                    reply_markup=admin_order_kb(order_id),
-                )
-            except Exception:
-                logging.exception("خطا در ارسال جایزه رفرال به ادمین")
-        return
-
-    
-    if data == "support_indirect":
-        context.user_data["state"] = "awaiting_support_message"
-        await query.edit_message_text(SUPPORT_INDIRECT_TEXT, reply_markup=support_indirect_kb())
-        return
-
-    if data == "support_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(SUPPORT_TEXT, reply_markup=support_kb())
-        return
-
-    if data.startswith("support_reply_"):
-        ticket_id = data[len("support_reply_"):]
-        if ticket_id not in SUPPORT_TICKETS:
-            await query.answer("این تیکت قبلا پاسخ داده شده یا پیدا نشد.", show_alert=True)
-            return
-        ADMIN_WAITING_SUPPORT_REPLY[update.effective_chat.id] = ticket_id
-        await query.edit_message_text(
-            (query.message.text or "") + "\n\nپاسخ خود را بگید"
-        )
-        return
-
-    
-    if data == "product_stars":
-        context.user_data["state"] = "awaiting_stars_amount"
-        context.user_data["pending_stars"] = {}
-        await query.edit_message_text(STARS_BUY_TEXT, reply_markup=stars_back_kb())
-        return
-
-    if data == "stars_back_to_amount":
-        context.user_data["state"] = "awaiting_stars_amount"
-        context.user_data["pending_stars"] = {}
-        await query.edit_message_text(STARS_BUY_TEXT, reply_markup=stars_back_kb())
-        return
-
-    if data == "stars_username_self":
-        if user.username:
-            username = "@" + user.username
-            context.user_data.setdefault("pending_stars", {})["username"] = username
-            context.user_data["state"] = None
-            await query.edit_message_text(
-                confirm_username_text(username), reply_markup=confirm_stars_username_kb()
-            )
-        else:
-            context.user_data["state"] = "awaiting_stars_username"
-            await query.edit_message_text(
-                "شما در تلگرام یوزرنیم ندارید.\n"
-                "لطفا یوزرنیم شخص مورد نظر را با @ ارسال کنید.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔙 بازگشت", callback_data="stars_back_to_amount"),
-                ]]),
-            )
-        return
-
-    if data == "stars_confirm_no":
-        context.user_data["state"] = "awaiting_stars_username"
-        await query.edit_message_text(ASK_USERNAME_TEXT, reply_markup=ask_stars_username_kb())
-        return
-
-    if data == "stars_confirm_yes":
-        s = context.user_data.get("pending_stars", {})
-        count = s.get("count", 0)
-        username = s.get("username", "-")
-        s["price"] = count * STARS_PRICE
-        s["discount_applied"] = False
-        price = s["price"]
-        disc = get_user(user.id)["discount_balance"]
-        await query.edit_message_text(
-            stars_invoice_text(count, username, price, disc, price),
-            reply_markup=stars_invoice_kb(False),
-        )
-        return
-
-    if data == "stars_invoice_discount":
-        s = context.user_data.get("pending_stars", {})
-        s["discount_applied"] = not s.get("discount_applied", False)
-        count = s.get("count", 0)
-        username = s.get("username", "-")
-        price = s.get("price", count * STARS_PRICE)
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(s, user.id)
-        await query.edit_message_text(
-            stars_invoice_text(count, username, price, disc, final),
-            reply_markup=stars_invoice_kb(s["discount_applied"]),
-        )
-        return
-
-    if data == "stars_invoice_cancel":
-        context.user_data["pending_stars"] = None
-        context.user_data["state"] = None
-        await query.edit_message_text(CANCELLED_TEXT)
-        return
-
-    if data == "stars_invoice_confirm":
-        s = context.user_data.get("pending_stars", {})
-        count = s.get("count", 0)
-        username = s.get("username", "-")
-        price = s.get("price", count * STARS_PRICE)
-        final = compute_final_price(s, user.id)
-        u = get_user(user.id)
-        if u["balance"] >= final:
-            u["balance"] -= final
-            consume_discount_if_applied(s, user.id)
-            apply_referral_commission(user.id, final)
-            order_id = new_id()
-            u["orders"].append(f"⭐️ خرید {count} استارز - به مبلغ {fmt(final)} تومان")
-            u["orders"] = u["orders"][-50:]
-            context.user_data["pending_stars"] = None
-            ORDERS[order_id] = {
-                "type": "stars",
-                "chat_id": update.effective_chat.id,
-                "user_id": user.id,
-                "buyer_name": user.full_name,
-                "count": count,
-                "username": username,
-                "price": final,
-                "status": "pending",
-                "created_at": persian_now_str(),
-            }
-            save_data()
-            await query.edit_message_text(stars_success_text(count, username, final, order_id))
-            if ADMIN_CHAT_ID:
-                try:
-                    await context.bot.send_message(
-                        ADMIN_CHAT_ID,
-                        admin_stars_text(user, count, username, final, order_id),
-                        reply_markup=admin_order_kb(order_id),
-                    )
-                except Exception:
-                    logging.exception("خطا در ارسال سفارش استارز به ادمین")
-        else:
-            shortfall = final - u["balance"]
-            context.user_data["topup_origin"] = "invoice"
-            context.user_data["last_invoice_shortfall_price"] = final
-            await query.edit_message_text(insufficient_text(shortfall), reply_markup=insufficient_kb())
-        return
-
-    
-    if data == "product_buy_ton":
-        context.user_data["state"] = "awaiting_ton_amount"
-        context.user_data["pending_ton"] = {}
-        await query.edit_message_text(TON_BUY_TEXT, reply_markup=ton_back_kb())
-        return
-
-    if data == "ton_back_to_amount":
-        context.user_data["state"] = "awaiting_ton_amount"
-        context.user_data["pending_ton"] = {}
-        await query.edit_message_text(TON_BUY_TEXT, reply_markup=ton_back_kb())
-        return
-
-    if data == "ton_memo_yes":
-        context.user_data["state"] = "awaiting_ton_memo"
-        await query.edit_message_text(TON_MEMO_INPUT_TEXT, reply_markup=ton_memo_input_kb())
-        return
-
-    if data == "ton_memo_input_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(TON_MEMO_QUESTION_TEXT, reply_markup=ton_memo_kb())
-        return
-
-    if data == "ton_memo_skip":
-        ton = context.user_data.get("pending_ton", {})
-        amount = ton.get("amount", 0)
-        wallet = ton.get("wallet", "-")
-        ton["memo"] = "ندارد"
-        ton["price"] = int(amount * TON_PRICE)
-        ton["discount_applied"] = False
-        price = ton["price"]
-        disc = get_user(user.id)["discount_balance"]
-        await query.edit_message_text(
-            ton_invoice_text(amount, wallet, "ندارد", price, disc, price),
-            reply_markup=ton_invoice_kb(False),
-        )
-        return
-
-    if data == "ton_memo_back":
-        context.user_data["state"] = "awaiting_ton_wallet"
-        await query.edit_message_text(TON_WALLET_TEXT, reply_markup=ton_wallet_back_kb())
-        return
-
-    if data == "ton_invoice_discount":
-        ton = context.user_data.get("pending_ton", {})
-        ton["discount_applied"] = not ton.get("discount_applied", False)
-        amount = ton.get("amount", 0)
-        wallet = ton.get("wallet", "-")
-        memo = ton.get("memo", "ندارد")
-        price = ton.get("price", int(amount * TON_PRICE))
-        disc = get_user(user.id)["discount_balance"]
-        final = compute_final_price(ton, user.id)
-        await query.edit_message_text(
-            ton_invoice_text(amount, wallet, memo, price, disc, final),
-            reply_markup=ton_invoice_kb(ton["discount_applied"]),
-        )
-        return
-
-    if data == "ton_invoice_cancel":
-        context.user_data["pending_ton"] = None
-        context.user_data["state"] = None
-        await query.edit_message_text(CANCELLED_TEXT)
-        return
-
-    if data == "ton_invoice_confirm":
-        ton = context.user_data.get("pending_ton", {})
-        amount = ton.get("amount", 0)
-        wallet = ton.get("wallet", "-")
-        memo = ton.get("memo", "ندارد")
-        price = ton.get("price", int(amount * TON_PRICE))
-        final = compute_final_price(ton, user.id)
-        u = get_user(user.id)
-        if u["balance"] >= final:
-            u["balance"] -= final
-            consume_discount_if_applied(ton, user.id)
-            apply_referral_commission(user.id, final)
-            order_id = new_id()
-            u["orders"].append(
-                f"💱 خرید ارز تون - به مبلغ {fmt(final)} تومان"
-            )
-            u["orders"] = u["orders"][-50:]
-            context.user_data["pending_ton"] = None
-            ORDERS[order_id] = {
-                "type": "ton",
-                "chat_id": update.effective_chat.id,
-                "user_id": user.id,
-                "buyer_name": user.full_name,
-                "amount": amount,
-                "wallet": wallet,
-                "memo": memo,
-                "price": final,
-                "status": "pending",
-                "created_at": persian_now_str(),
-            }
-            save_data()
-            await query.edit_message_text(ton_success_text(amount, wallet, final, order_id))
-            if ADMIN_CHAT_ID:
-                try:
-                    await context.bot.send_message(
-                        ADMIN_CHAT_ID,
-                        admin_ton_text(user, amount, wallet, memo, final, order_id),
-                        reply_markup=admin_order_kb(order_id),
-                        parse_mode="HTML",
-                    )
-                except Exception:
-                    logging.exception("خطا در ارسال سفارش تون به ادمین")
-        else:
-            shortfall = final - u["balance"]
-            context.user_data["topup_origin"] = "invoice"
-            context.user_data["last_invoice_shortfall_price"] = final
-            await query.edit_message_text(insufficient_text(shortfall), reply_markup=insufficient_kb())
-        return
-
-    
-    if data == "admin_panel_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(admin_panel_text(), reply_markup=admin_panel_kb())
-        return
-
-    if data == "admin_daily_limit":
-        await query.edit_message_text(admin_daily_limit_text(), reply_markup=admin_daily_limit_kb())
-        return
-
-    if data == "admin_daily_limit_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(admin_daily_limit_text(), reply_markup=admin_daily_limit_kb())
-        return
-
-    if data == "admin_change_daily_limit":
-        context.user_data["state"] = "admin_awaiting_daily_limit"
-        await query.edit_message_text(
-            admin_ask_daily_limit_text(), reply_markup=admin_daily_limit_ask_kb()
-        )
-        return
-
-    
-    if data == "admin_profit_menu":
-        await query.edit_message_text(admin_profit_menu_text(), reply_markup=admin_profit_menu_kb())
-        return
-
-    if data == "admin_profit_menu_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(admin_profit_menu_text(), reply_markup=admin_profit_menu_kb())
-        return
-
-    if data == "admin_profit_stars":
-        await query.edit_message_text(admin_profit_stars_text(), reply_markup=admin_profit_detail_kb("stars"))
-        return
-
-    if data == "admin_profit_ton":
-        await query.edit_message_text(admin_profit_ton_text(), reply_markup=admin_profit_detail_kb("ton"))
-        return
-
-    if data == "admin_profit_gift":
-        await query.edit_message_text(admin_profit_gift_text(), reply_markup=admin_profit_detail_kb("gift"))
-        return
-
-    if data == "admin_profit_premium":
-        await query.edit_message_text(admin_profit_premium_text(), reply_markup=admin_profit_detail_kb("premium"))
-        return
-
-    if data.startswith("admin_set_profit_"):
-        product = data[len("admin_set_profit_"):]
-        fa_names = {"stars": "استارز", "ton": "تون", "gift": "گیفت استارز", "premium": "پرمیوم"}
-        context.user_data["state"] = f"admin_awaiting_profit_{product}"
-        await query.edit_message_text(
-            admin_ask_profit_text(fa_names.get(product, product)),
-            reply_markup=admin_profit_ask_kb(product),
-        )
-        return
-
-    if data == "admin_reset_confirm":
-        await query.edit_message_text(
-            "⚠️ هشدار!\n\nاین عمل برگشت‌ناپذیر است.\n"
-            "تمام کاربران، موجودی‌ها، سفارش‌ها و داده‌های ذخیره‌شده کاملاً پاک می‌شوند.\n\n"
-            "آیا مطمئن هستید؟",
-            reply_markup=admin_reset_confirm_kb(),
-        )
-        return
-
-    if data == "admin_reset_yes":
-        USERS.clear()
-        USER_NAMES.clear()
-        ORDERS.clear()
-        TOPUP_REQUESTS.clear()
-        PENDING_REFERRALS.clear()
-        SUPPORT_TICKETS.clear()
-        ADMIN_WAITING_REJECT.clear()
-        ADMIN_WAITING_SUPPORT_REPLY.clear()
-        
-        try:
-            if os.path.exists(DATA_FILE):
-                os.remove(DATA_FILE)
-        except Exception:
-            logging.exception("خطا در پاک کردن فایل داده")
-        save_data()
-        await query.edit_message_text(
-            "✅ تمام داده‌های ربات پاک شد.\n\nکاربران باید دوباره /start بزنند.",
-            reply_markup=admin_back_kb(),
-        )
-        return
-
-    if data == "admin_toggle_bot":
-        BOT_ENABLED = not BOT_ENABLED
-        save_data()
-        await query.edit_message_text(admin_panel_text(), reply_markup=admin_panel_kb())
-        return
-
-    if data == "admin_toggle_referral_points":
-        REFERRAL_POINTS_ENABLED = not REFERRAL_POINTS_ENABLED
-        save_data()
-        await query.edit_message_text(admin_panel_text(), reply_markup=admin_panel_kb())
-        return
-
-    
-    if data == "admin_broadcast":
-        context.user_data["state"] = "admin_awaiting_broadcast_text"
-        await query.edit_message_text(ADMIN_BROADCAST_ASK_TEXT, reply_markup=admin_broadcast_ask_kb())
-        return
-
-    if data == "admin_broadcast_no":
-        context.user_data["state"] = "admin_awaiting_broadcast_text"
-        await query.edit_message_text(ADMIN_BROADCAST_ASK_TEXT, reply_markup=admin_broadcast_ask_kb())
-        return
-
-    if data == "admin_broadcast_yes":
-        broadcast_text = context.user_data.get("broadcast_text", "")
-        success, fail = 0, 0
-        for uid in list(USERS.keys()):
-            try:
-                await context.bot.send_message(uid, broadcast_message_text(broadcast_text))
-                success += 1
-            except Exception:
-                fail += 1
-        context.user_data["broadcast_text"] = None
-        await query.edit_message_text(
-            broadcast_done_text(success, fail), reply_markup=admin_back_kb()
-        )
-        return
-
-    
-    if data == "admin_view_users":
-        await query.edit_message_text(view_users_text(), reply_markup=admin_back_kb())
-        return
-
-    
-    if data == "admin_price_menu":
-        await query.edit_message_text(ADMIN_PRICE_MENU_TEXT, reply_markup=admin_price_menu_kb())
-        return
-
-    if data == "admin_price_menu_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(ADMIN_PRICE_MENU_TEXT, reply_markup=admin_price_menu_kb())
-        return
-
-    if data == "admin_price_giftnft":
-        await query.answer("این بخش بزودی فعال می‌شود ⏳", show_alert=True)
-        return
-
-    
-    if data == "admin_price_stars":
-        await query.edit_message_text(admin_stars_price_text(), reply_markup=admin_stars_price_kb())
-        return
-
-    if data == "admin_change_stars_price":
-        context.user_data["state"] = "admin_awaiting_stars_price"
-        await query.edit_message_text(
-            admin_ask_stars_price_text(), reply_markup=admin_stars_price_ask_kb()
-        )
-        return
-
-    if data == "admin_price_stars_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(admin_stars_price_text(), reply_markup=admin_stars_price_kb())
-        return
-
-    
-    if data == "admin_price_ton":
-        await query.edit_message_text(admin_ton_price_text(), reply_markup=admin_ton_price_kb())
-        return
-
-    if data == "admin_change_ton_price":
-        context.user_data["state"] = "admin_awaiting_ton_price"
-        await query.edit_message_text(
-            admin_ask_ton_price_text(), reply_markup=admin_ton_price_ask_kb()
-        )
-        return
-
-    if data == "admin_price_ton_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(admin_ton_price_text(), reply_markup=admin_ton_price_kb())
-        return
-
-    
-    if data == "admin_price_premium":
-        await query.edit_message_text(admin_premium_price_text(), reply_markup=admin_premium_price_kb())
-        return
-
-    if data == "admin_change_premium_price":
-        await query.edit_message_text(
-            ADMIN_PREMIUM_PLAN_SELECT_TEXT, reply_markup=admin_premium_plan_select_kb()
-        )
-        return
-
-    if data == "admin_price_premium_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(admin_premium_price_text(), reply_markup=admin_premium_price_kb())
-        return
-
-    if data in ("admin_premium_plan_3", "admin_premium_plan_6", "admin_premium_plan_12"):
-        plan = data.split("_")[-1]
-        context.user_data["state"] = f"admin_awaiting_premium_price_{plan}"
-        await query.edit_message_text(
-            admin_ask_premium_price_text(plan), reply_markup=admin_premium_price_ask_kb()
-        )
-        return
-
-    if data == "admin_premium_plan_select_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(
-            ADMIN_PREMIUM_PLAN_SELECT_TEXT, reply_markup=admin_premium_plan_select_kb()
-        )
-        return
-
-    
-    if data == "admin_price_giftstars":
-        await query.edit_message_text(ADMIN_GIFT_PRICE_LIST_TEXT, reply_markup=admin_gift_price_list_kb())
-        return
-
-    if data == "admin_gift_price_list_back":
-        context.user_data["state"] = None
-        await query.edit_message_text(ADMIN_GIFT_PRICE_LIST_TEXT, reply_markup=admin_gift_price_list_kb())
-        return
-
-    if data.startswith("admin_gift_price_detail_back_"):
-        key = data[len("admin_gift_price_detail_back_"):]
-        context.user_data["state"] = None
-        await query.edit_message_text(
-            admin_gift_price_detail_text(key), reply_markup=admin_gift_price_detail_kb(key)
-        )
-        return
-
-    if data.startswith("admin_change_gift_price_"):
-        key = data[len("admin_change_gift_price_"):]
-        context.user_data["state"] = f"admin_awaiting_gift_price_{key}"
-        await query.edit_message_text(
-            admin_ask_gift_price_text(key), reply_markup=admin_gift_price_ask_kb(key)
-        )
-        return
-
-    if data.startswith("admin_gift_price_"):
-        key = data[len("admin_gift_price_"):]
-        if key in GIFTS:
-            await query.edit_message_text(
-                admin_gift_price_detail_text(key), reply_markup=admin_gift_price_detail_kb(key)
-            )
-        return
-
-async def reset_daily_limits_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    today = today_str()
-    for u in USERS.values():
-        u["daily_topup_used"] = 0
-        u["daily_topup_date"] = today
-    logging.info("سقف مجاز شارژ روزانه همه کاربران ریست شد.")
-
-async def update_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    global BASE_TON_PRICE
-    if not HAS_HTTPX:
-        return
+async def show_support(message: Message, state: FSMContext):
+    await message.answer(
+        "لطفاً یکی از گزینههای زیر را انتخاب کنید تا با پشتیبانی ارتباط بگیرید 👇",
+        reply_markup=support_kb())
+
+
+async def show_trust(message: Message, state: FSMContext):
+    await message.answer(TRUST_TEXT, reply_markup=back_kb("nav:main"))
+
+
+async def ask_track_code(message: Message, state: FSMContext):
+    await state.set_state(Account.track_code)
+    await message.answer(TRACK_INTRO_TEXT, reply_markup=back_kb("nav:main"))
+
+
+@router.message(Account.track_code, F.text)
+async def track_code_input(message: Message, state: FSMContext):
+    code = (message.text or "").strip()
+    await state.clear()
+    with closing(db()) as conn:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE tracking_code=?", (code,)).fetchone()
+    if row is None:
+        await message.answer(TRACK_NOT_FOUND.format(code=code),
+                             reply_markup=main_reply_kb())
+        return
+    status_fa = {
+        "pending": "⏳ در انتظار انجام",
+        "paid": "✅ پرداخت شده — در حال انجام",
+        "delivered": "🎉 تحویل داده شده",
+        "rejected": "❌ رد شده",
+        "refunded": "↩️ بازگشت وجه",
+    }.get(row["status"], row["status"])
+    await message.answer(
+        "🧾 وضعیت سفارش\n"
+        "\n"
+        f"🔎 کد رهگیری: <code>{row['tracking_code']}</code>\n"
+        f"📦 محصول: {row['title']}\n"
+        f"💵 مبلغ: {fmt(row['total'])} تومان\n"
+        f"📌 وضعیت: {status_fa}",
+        reply_markup=main_reply_kb())
+
+
+@router.callback_query(F.data == "nav:main")
+async def nav_main(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    await call.message.answer(WELCOME_TEXT, reply_markup=main_reply_kb())
+
+
+@router.callback_query(F.data == "nav:shop")
+async def nav_shop(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
-            r = await client.get(TON_PRICE_API_URL)
-            data = r.json()
-            price_rls = float(data["stats"]["ton-rls"]["latest"])
-            new_base = round(price_rls / 10)  
-            if new_base > 0 and new_base != BASE_TON_PRICE:
-                BASE_TON_PRICE = new_base
-                recalc_prices()
-                logging.info(f"قیمت تون بروز شد: {fmt(BASE_TON_PRICE)} تومان (پایه) ← {fmt(TON_PRICE)} تومان (فروش)")
-    except Exception as e:
-        logging.warning(f"خطا در دریافت قیمت تون از API: {e}")
+        await call.message.edit_text(
+            "🛍 دسته‌بندی محصولات را انتخاب کنید:", reply_markup=shop_menu_kb())
+    except TelegramBadRequest:
+        await call.message.answer(
+            "🛍 دسته‌بندی محصولات را انتخاب کنید:", reply_markup=shop_menu_kb())
 
-async def autosave_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    save_data()
 
-def main() -> None:
-    start_render_keep_alive()
-    load_data()  
+# ---------------------------------------------------------------------------
+# Invoice engine (shared by stars / premium / crypto / gifts / reactions)
+# FSM data keys: kind, title, qty, qty_label, unit_price, gross, recipient,
+#                code, code_percent, code_discount, use_discount,
+#                discount_used, payable, extra
+# ---------------------------------------------------------------------------
 
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-    app.add_handler(CallbackQueryHandler(callback_router))
+async def open_invoice(message: Message, state: FSMContext, **inv):
+    inv.setdefault("code", None)
+    inv.setdefault("code_percent", 0)
+    inv.setdefault("code_discount", 0)
+    inv.setdefault("use_discount", False)
+    inv.setdefault("discount_used", 0)
+    inv["payable"] = int(inv["gross"] - inv["code_discount"])
+    await state.set_data(inv)
+    user = get_user(message.from_user.id)
+    await state.set_state(None)
+    await message.answer(
+        invoice_text(inv, user),
+        reply_markup=invoice_kb(user["discount_balance"] > 0, bool(inv["code"])))
 
-    if app.job_queue:
-        app.job_queue.run_daily(
-            reset_daily_limits_job,
-            time=dt_time(hour=0, minute=0, second=0, tzinfo=TEHRAN_TZ),
-        )
-        
-        app.job_queue.run_repeating(autosave_job, interval=120, first=60)
-        
-        app.job_queue.run_repeating(update_prices_job, interval=10, first=5)
+
+async def refresh_invoice(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    user = get_user(call.from_user.id)
+    try:
+        await call.message.edit_text(
+            invoice_text(data, user),
+            reply_markup=invoice_kb(user["discount_balance"] > 0,
+                                    bool(data.get("code"))))
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data == "inv:code")
+async def invoice_code_prompt(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(Shop.discount_code)
+    await call.message.answer(
+        "🎟 کد تخفیف خود را ارسال کنید:\n"
+        "📌 مثال: WelcomeCode\n\n"
+        "برای انصراف /cancel را بزنید.")
+
+
+@router.message(Shop.discount_code, F.text)
+async def invoice_code_input(message: Message, state: FSMContext):
+    code = (message.text or "").strip()
+    with closing(db()) as conn:
+        row = conn.execute(
+            "SELECT * FROM discount_codes WHERE code=? AND active=1",
+            (code,)).fetchone()
+    data = await state.get_data()
+    if row is None:
+        await message.answer(
+            "❌ کد تخفیف وارد شده معتبر نیست یا منقضی شده است!\n"
+            "دوباره تلاش کنید یا /cancel را بزنید.")
+        return
+    await state.set_state(None)
+    percent = row["percent"]
+    code_discount = int(data["gross"] * percent / 100)
+    data.update(code=code, code_percent=percent, code_discount=code_discount)
+    data["payable"] = int(data["gross"] - code_discount - data.get("discount_used", 0))
+    await state.set_data(data)
+    user = get_user(message.from_user.id)
+    await message.answer(
+        f"✅ کد تخفیف «{code}» با {percent}٪ تخفیف اعمال شد.")
+    await message.answer(
+        invoice_text(data, user),
+        reply_markup=invoice_kb(user["discount_balance"] > 0, True))
+
+
+@router.callback_query(F.data == "inv:remove_code")
+async def invoice_remove_code(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    data.update(code=None, code_percent=0, code_discount=0)
+    data["payable"] = int(data["gross"] - data.get("discount_used", 0))
+    await state.set_data(data)
+    await call.answer("🗑 کد تخفیف حذف شد.")
+    await refresh_invoice(call, state)
+
+
+@router.callback_query(F.data == "inv:use_discount")
+async def invoice_use_discount(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    user = get_user(call.from_user.id)
+    remaining = int(data["gross"] - data.get("code_discount", 0))
+    use = min(user["discount_balance"], remaining)
+    if use <= 0:
+        await call.answer("🎁 موجودی تخفیف شما صفر است.", show_alert=True)
+        return
+    data["use_discount"] = True
+    data["discount_used"] = use
+    data["payable"] = remaining - use
+    await state.set_data(data)
+    await call.answer(f"🎁 {fmt(use)} تومان از موجودی تخفیف شما اعمال شد.")
+    await refresh_invoice(call, state)
+
+
+@router.callback_query(F.data == "inv:cancel")
+async def invoice_cancel(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer("🚫 خرید لغو شد.")
+    try:
+        await call.message.edit_text(CANCEL_TEXT, reply_markup=shop_menu_kb())
+    except TelegramBadRequest:
+        await call.message.answer(CANCEL_TEXT, reply_markup=shop_menu_kb())
+
+
+@router.callback_query(F.data == "inv:confirm")
+async def invoice_confirm(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if not data or "payable" not in data:
+        await call.answer("❌ فاکتوری یافت نشد.", show_alert=True)
+        return
+    user = get_user(call.from_user.id)
+    payable = int(data["payable"])
+    if user["balance"] < payable:
+        await call.answer("❌ موجودی کافی نیست!", show_alert=True)
+        await call.message.answer(
+            insufficient_text(payable, user["balance"]),
+            reply_markup=main_reply_kb())
+        return
+    # Deduct: discount balance first (if applied), then main balance.
+    if data.get("use_discount") and data.get("discount_used"):
+        add_balance(call.from_user.id, -int(data["discount_used"]),
+                    "discount_balance")
+    if payable:
+        add_balance(call.from_user.id, -payable, "balance")
+    paid_from = "wallet+discount" if data.get("use_discount") else "wallet"
+    code = create_order(
+        call.from_user.id, data["kind"], data["title"], data.get("qty", 0),
+        data.get("recipient", ""), payable + int(data.get("discount_used", 0)),
+        paid_from, data.get("extra", ""))
+    await state.clear()
+    await call.answer("✅ پرداخت با موفقیت انجام شد.")
+    await call.message.answer(
+        "✅ سفارش شما با موفقیت ثبت شد!\n"
+        "\n"
+        f"📦 محصول: {data['title']}\n"
+        f"💵 مبلغ پرداختی: {fmt(payable + int(data.get('discount_used', 0)))} تومان\n"
+        f"🔎 کد رهگیری: <code>{code}</code>\n"
+        "\n"
+        "🚀 سفارش به صورت خودکار در حال انجام است.\n"
+        "📌 با دکمه «پیگیری سفارش» می‌توانید وضعیت آن را ببینید.",
+        reply_markup=main_reply_kb())
+    await deliver_order(call.bot, code)
+
+
+async def deliver_order(bot: Bot, tracking_code: str) -> None:
+    """TODO(stub): real supplier integration goes here.
+
+    Visible behaviour only: the order is marked delivered, the buyer earns
+    referral points, the referrer (if any) earns their level commission, and
+    admins are notified. Replace the body with the real Fragment / supplier
+    API calls when connecting the production backend.
+    """
+    with closing(db()) as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE tracking_code=?",
+            (tracking_code,)).fetchone()
+    if order is None:
+        return
+    set_order_status(tracking_code, "delivered")
+    buyer = get_user(order["user_id"])
+    if buyer is None:
+        return
+    # Buyer points: 1 point per 100,000 Toman spent (min 1 per order).
+    points = max(1, int(order["total"]) // 100000)
+    add_balance(buyer["id"], points, "points")
+    # Referral commission -> referrer's earnings (level 5% / 6% / 8%).
+    if buyer["ref_by"]:
+        referrer = get_user(buyer["ref_by"])
+        if referrer is not None:
+            pct = referral_percent(referrer["ref_count"])
+            commission = int(order["total"] * pct / 100)
+            if commission > 0:
+                add_balance(referrer["id"], commission, "ref_earnings")
+                add_balance(referrer["id"], commission, "total_ref_earned")
+                try:
+                    await bot.send_message(
+                        referrer["id"],
+                        "🎉 کمیسیون زیرمجموعه‌گیری!\n"
+                        f"💰 {fmt(commission)} تومان ({pct}٪ از خرید زیرمجموعه شما) "
+                        "به درآمد شما اضافه شد.")
+                except Exception:
+                    pass
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id,
+                "🛍 سفارش جدید (تحویل خودکار - استاب)\n"
+                f"🔎 کد: <code>{tracking_code}</code>\n"
+                f"📦 {order['title']}\n"
+                f"👤 کاربر: {order['user_id']}\n"
+                f"💵 مبلغ: {fmt(order['total'])} تومان")
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Stars (§6)
+# ---------------------------------------------------------------------------
+
+def stars_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("محاسبه با موجودی من", "stars:calc", style=STYLE_PRIMARY),
+         btn("بــرگـشـت", "nav:shop")],
+    ])
+
+
+@router.callback_query(F.data == "shop:stars")
+async def stars_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(Shop.stars_qty)
+    await state.set_data({"kind": "stars"})
+    await call.message.answer(STARS_INTRO, reply_markup=stars_kb())
+
+
+@router.callback_query(F.data == "stars:calc", Shop.stars_qty)
+async def stars_calc(call: CallbackQuery, state: FSMContext):
+    user = get_user(call.from_user.id)
+    unit = price("price_per_star")
+    affordable = int(user["balance"] // unit) if unit else 0
+    if affordable < 50:
+        need = int(round(50 * unit))
+        await call.answer()
+        await call.message.answer(
+            "❌ موجودی ناکافی!\n"
+            f"💰 موجودی اصلی شما: {fmt(user['balance'])} تومان\n"
+            f"🎁 موجودی تخفیف: {fmt(user['discount_balance'])} تومان\n"
+            f"‼️ راهکار: شما میتوانید حساب موجودی اصلی خود را به مبلغ {fmt(need)} تومان شارژ کنید و 50 استارز را خریداری کنید!")
+        return
+    data = await state.get_data()
+    data.update(qty=affordable, unit_price=unit)
+    await state.set_data(data)
+    await state.set_state(Shop.recipient)
+    await call.answer()
+    await call.message.answer(
+        RECIPIENT_TEXT, reply_markup=recipient_kb(call.from_user.first_name))
+
+
+@router.message(Shop.stars_qty, F.text)
+async def stars_qty_input(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text.isdigit():
+        await message.answer("❌ لطفاً فقط عدد ارسال کنید.\n📌 مثال: 100")
+        return
+    qty = int(text)
+    if qty < 50:
+        await message.answer(
+            "❌ حداقل خرید استارز 50 عدد است!\n"
+            f"🔢 تعداد وارد شده: {qty}\n"
+            "لطفاً تعداد بیشتری وارد کنید.")
+        return
+    data = await state.get_data()
+    data.update(qty=qty, unit_price=price("price_per_star"))
+    await state.set_data(data)
+    await state.set_state(Shop.recipient)
+    await message.answer(
+        RECIPIENT_TEXT, reply_markup=recipient_kb(message.from_user.first_name))
+
+
+async def after_recipient(message_or_call, state: FSMContext, recipient: str):
+    """Build the invoice once the recipient is known (shared by shops)."""
+    data = await state.get_data()
+    data["recipient"] = recipient
+    kind = data.get("kind")
+    if kind == "stars":
+        gross = int(round(data["qty"] * data["unit_price"]))
+        data.update(title="استارز",
+                    qty_label=f"{data['qty']}", gross=gross)
+    elif kind == "premium":
+        data.update(title="پرمیوم",
+                    qty_label=f"{data['months']}.00 ماهه",
+                    gross=int(data["unit_price"]))
+    elif kind == "gift":
+        unit = price("price_per_star")
+        gross = int(round(data["gift_stars"] * data["gift_qty"] * unit))
+        if not data.get("extra"):
+            data["extra"] = (
+                f"comment={data.get('gift_comment', '')};"
+                f"hide={int(bool(data.get('gift_hide')))}")
+        data.update(
+            title="گیفت",
+            qty_label=f"گیفت {data['gift_name']} ({data['gift_stars']} ⭐️)",
+            gross=gross)
+    elif kind in ("ton_wallet", "ton_personal", "ton_balance",
+                  "trx", "dogs", "usdt"):
+        data["gross"] = int(round(data["qty"] * data["unit_price"]))
+    elif kind == "reaction":
+        unit = price("price_per_star") / 10  # reaction unit price derived, see note
+        data["unit_price"] = unit
+        data.update(title=f"❤️ ری‌اکشن تلگرام ({data['qty']} عدد)",
+                    qty_label=f"{data['qty']} ری‌اکشن",
+                    gross=int(round(data["qty"] * unit)))
+    await state.set_data(data)
+    msg = message_or_call.message if isinstance(message_or_call, CallbackQuery) \
+        else message_or_call
+    await open_invoice(msg, state, **data)
+
+
+@router.callback_query(F.data == "rcpt:self", Shop.recipient)
+async def recipient_self(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    recip = f"@{call.from_user.username}" if call.from_user.username \
+        else str(call.from_user.id)
+    await after_recipient(call, state, recip)
+
+
+@router.message(Shop.recipient, F.text)
+async def recipient_input(message: Message, state: FSMContext):
+    recip = (message.text or "").strip()
+    if len(recip) < 3:
+        await message.answer("❌ آیدی گیرنده معتبر نیست، دوباره ارسال کنید.")
+        return
+    await after_recipient(message, state, recip)
+
+
+# ---------------------------------------------------------------------------
+# Premium (§7)
+# ---------------------------------------------------------------------------
+
+PREMIUM_PLANS = [(3, "premium_3"), (6, "premium_6"), (12, "premium_12")]
+
+
+def premium_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("3 ماهه", "prem:3", style=STYLE_PRIMARY),
+         btn("6 ماهه", "prem:6", style=STYLE_PRIMARY)],
+        [btn("1 ساله", "prem:12", style=STYLE_PRIMARY)],
+        [btn("بــرگـشـت", "nav:shop")],
+    ])
+
+
+@router.callback_query(F.data == "shop:premium")
+async def premium_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await call.message.answer(PREMIUM_INTRO, reply_markup=premium_kb())
+
+
+@router.callback_query(F.data.startswith("prem:"))
+async def premium_pick(call: CallbackQuery, state: FSMContext):
+    months = int(call.data.split(":")[1])
+    key = dict(PREMIUM_PLANS)[months]
+    await call.answer()
+    await state.set_data({"kind": "premium", "months": months,
+                          "qty": months, "unit_price": price(key)})
+    await state.set_state(Shop.recipient)
+    await call.message.answer(
+        RECIPIENT_TEXT, reply_markup=recipient_kb(call.from_user.first_name))
+
+
+# ---------------------------------------------------------------------------
+# Crypto (§8)
+# ---------------------------------------------------------------------------
+
+CRYPTO_INTRO = (
+    "🪙 خرید ارز دیجیتال 🪙\n"
+    "\n"
+    "💱 خرید آنی تون‌کوین، ترون، داگز و تتر با موجودی کیف پول ریالی شما\n"
+    "🚀 انتقال خودکار به آدرس کیف پول شما\n"
+    "\n"
+    "🔻 ارز مورد نظر را انتخاب کنید:"
+)
+
+TON_INTRO = (
+    "💎 خرید تون‌کوین (TON)\n"
+    "\n"
+    "سه روش خرید تون در استارزیفای:\n"
+    "🔹 فعال‌سازی کیف پول: دریافت 0.1 تون برای فعال‌سازی کیف پول تون شما"
+    " با قیمت ثابت.\n"
+    "🔹 کیف پول شخصی: خرید تون و انتقال به آدرس کیف پول شخصی شما.\n"
+    "🔹 موجودی تون: خرید تون و نگهداری به صورت موجودی داخل ربات.\n"
+    "\n"
+    "🔻 روش مورد نظر را انتخاب کنید:"
+)
+
+
+def crypto_menu_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("💎 خرید ارز تون", "crypto:ton", style=STYLE_PRIMARY, emoji_key="crypto"),
+         btn("خرید ارز ترون", "crypto:trx", style=STYLE_PRIMARY)],
+        [btn("🐶 خرید ارز داگز", "crypto:dogs", style=STYLE_PRIMARY),
+         btn("خرید ارز تتر", "crypto:usdt", style=STYLE_PRIMARY)],
+        [btn("بــرگـشـت", "nav:shop")],
+    ])
+
+
+def ton_menu_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("فعالسازی ولت تلگرام", "crypto:ton_wallet", style=STYLE_SUCCESS),
+         btn("واریز به ولت شخصی", "crypto:ton_personal", style=STYLE_PRIMARY)],
+        [btn("شارژ مستقیم اکانت تلگرام ( تون بالانس)", "crypto:ton_balance",
+             style=STYLE_PRIMARY)],
+        [btn("بــرگـشـت", "shop:crypto")],
+    ])
+
+
+@router.callback_query(F.data == "shop:crypto")
+async def crypto_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    try:
+        await call.message.edit_text(CRYPTO_INTRO, reply_markup=crypto_menu_kb())
+    except TelegramBadRequest:
+        await call.message.answer(CRYPTO_INTRO, reply_markup=crypto_menu_kb())
+
+
+@router.callback_query(F.data == "crypto:ton")
+async def crypto_ton(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await call.message.answer(TON_INTRO, reply_markup=ton_menu_kb())
+
+
+@router.callback_query(F.data == "crypto:calc")
+async def crypto_calc(call: CallbackQuery, state: FSMContext):
+    """«محاسبه با موجودی من»: how much TON the wallet balance buys."""
+    user = get_user(call.from_user.id)
+    unit = price("ton_balance_price")
+    amount = (user["balance"] / unit) if unit else 0
+    await call.answer(
+        f"👛 موجودی شما: {fmt(user['balance'])} تومان\n"
+        f"💎 معادل تقریبی: {amount:.4f} تون (با نرخ موجودی تون)",
+        show_alert=True)
+
+
+CRYPTO_SPECS = {
+    # kind -> (title, unit price setting, min qty, fee note)
+    "trx": ("🔴 ترون (TRX)", "trx_price", 1.5, "➕ کارمزد انتقال: 1 TRX"),
+    "dogs": ("🐶 داگز (DOGS)", "dogs_price", 5000, ""),
+    "usdt": ("💵 تتر (USDT)", "usdt_price", 1, ""),
+    "ton_personal": ("💎 تون‌کوین — کیف پول شخصی", "ton_personal_price", 0.1, ""),
+    "ton_balance": ("💎 تون‌کوین — موجودی تون", "ton_balance_price", 1, ""),
+}
+
+
+@router.callback_query(F.data.startswith("crypto:"))
+async def crypto_pick(call: CallbackQuery, state: FSMContext):
+    kind = call.data.split(":", 1)[1]
+    if kind == "ton_wallet":
+        await call.answer()
+        # Fixed total price for the 0.1 TON activation: store it as a
+        # per-unit price of (fixed / 0.1) so qty*unit == the fixed price.
+        unit = price("ton_wallet_activation") / 0.1
+        await state.set_data({"kind": "ton_wallet",
+                              "title": "💎 فعال‌سازی کیف پول تون (0.1 TON)",
+                              "qty": 0.1, "qty_label": "0.1 TON",
+                              "unit_price": unit})
+        await state.set_state(Shop.recipient)
+        await call.message.answer(
+            "👛 آدرس کیف پول تون خود را ارسال کنید تا 0.1 تون فعال‌سازی "
+            "به آن واریز شود:")
+        return
+    if kind not in CRYPTO_SPECS:
+        return
+    title, key, min_qty, fee = CRYPTO_SPECS[kind]
+    await call.answer()
+    await state.set_data({"kind": kind, "unit_price": price(key),
+                          "min_qty": min_qty})
+    await state.set_state(Shop.crypto_qty)
+    text = (
+        f"{title}\n"
+        "\n"
+        f"💰 قیمت هر واحد: {fmt(price(key))} تومان\n"
+        f"🔢 حداقل خرید: {fmt(min_qty)}\n"
+    )
+    if fee:
+        text += f"{fee}\n"
+    if kind == "ton_personal":
+        text += "\n📝 در مرحله بعد آدرس کیف پول شما خواسته می‌شود."
+    text += "\n✍️ مقدار مورد نظر را ارسال کنید:"
+    await call.message.answer(text, reply_markup=back_kb())
+
+
+@router.message(Shop.crypto_qty, F.text)
+async def crypto_qty_input(message: Message, state: FSMContext):
+    raw = (message.text or "").strip().replace(",", ".")
+    try:
+        qty = float(raw)
+    except ValueError:
+        await message.answer("❌ لطفاً مقدار را به عدد ارسال کنید.\n📌 مثال: 2.5")
+        return
+    data = await state.get_data()
+    if qty < data["min_qty"]:
+        await message.answer(
+            f"❌ حداقل خرید این ارز {fmt(data['min_qty'])} واحد است!\n"
+            f"🔢 مقدار وارد شده: {fmt(qty)}")
+        return
+    titles = {k: v[0] for k, v in CRYPTO_SPECS.items()}
+    fee_qty = 1 if data["kind"] == "trx" else 0  # +1 TRX transfer fee
+    data.update(qty=qty + fee_qty,
+                qty_label=f"{fmt(qty)} واحد" + (" + 1 کارمزد" if fee_qty else ""),
+                title=titles[data["kind"]])
+    await state.set_data(data)
+    if data["kind"] == "ton_personal":
+        await state.set_state(Shop.recipient)
+        await message.answer(
+            "👛 آدرس کیف پول تون شخصی خود را ارسال کنید:")
+    elif data["kind"] == "ton_balance":
+        data["recipient"] = "موجودی تون داخل ربات"
+        await state.set_data(data)
+        await after_recipient(message, state, data["recipient"])
     else:
-        logging.warning(
-            "JobQueue در دسترس نیست؛ ریست خودکار سقف روزانه و ذخیره خودکار فعال نشد. "
-            "برای فعال‌سازی نصب کن: pip install \"python-telegram-bot[job-queue]\" --upgrade"
-        )
+        await state.set_state(Shop.recipient)
+        await message.answer(RECIPIENT_TEXT,
+                             reply_markup=recipient_kb(message.from_user.first_name))
 
-    print("ربات GiftIx در حال اجراست... برای توقف Ctrl+C بزن.")
-    print(f"داده‌ها در فایل ذخیره می‌شن: {DATA_FILE}")
-    app.run_polling()
-    save_data()  
+
+# ---------------------------------------------------------------------------
+# Gifts (§9) — 11 gifts, prices in Stars
+# ---------------------------------------------------------------------------
+
+GIFTS = [
+    ("💝", "قلب", 15), ("🧸", "تدی", 15),
+    ("🎁", "کادو", 25), ("🌹", "گل رز", 25),
+    ("🎂", "کیک", 50), ("💐", "گل", 50),
+    ("🍾", "بطری", 50), ("🚀", "سفینه", 50),
+    ("🏆", "جام", 100), ("💍", "حلقه", 100),
+    ("💎", "الماس", 100),
+]
+
+
+def gifts_kb() -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for idx, (emoji, name, stars) in enumerate(GIFTS):
+        row.append(btn(f"{emoji} گیفت {name} ({stars} ⭐️)", f"gift:{idx}",
+                       style=STYLE_SUCCESS, emoji_key="gift"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("بــرگـشـت", "nav:shop")])
+    return ikb(rows)
+
+
+def gift_qty_kb(qty: int) -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("➖ کم کردن", "gqty:-", style=STYLE_DANGER),
+         btn(f"{qty}", "gqty:noop", style=STYLE_PRIMARY),
+         btn("➕ اضافه کردن", "gqty:+", style=STYLE_SUCCESS)],
+        [btn("ادامه", "gqty:go", style=STYLE_SUCCESS)],
+        [btn("بــرگـشـت", "shop:gifts")],
+    ])
+
+
+@router.callback_query(F.data == "shop:gifts")
+async def gifts_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await call.message.answer(
+        "🎁 هدیه دادن گیفت ، تجربهای خاص در تلگرام!\n"
+        "\n"
+        "🌟 با گیفتهای استارزی میتونی دوستان، خانواده یا معشوقت رو شگفتزده کنی!\n"
+        "\n"
+        "💫 مزایای گیفتهای استارزی:\n"
+        "• 🎁 ارسال هدیه به دوستان و آشنایان برای سوپرایز کردن\n"
+        "• 👾 قابل نمایش روی پروفایل تلگرام\n"
+        "\n"
+        "💱 لطفاً دستهبندی گیفت مورد نظر خود را انتخاب کنید:",
+        reply_markup=ikb([
+            [btn("گیفت های عادی", "gifts:normal", style=STYLE_PRIMARY)],
+            [btn("بــرگـشـت", "nav:shop")],
+        ]))
+
+
+@router.callback_query(F.data == "gifts:normal")
+async def gifts_normal(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await call.message.answer(
+        "🎁 گیفت های عادی\n"
+        "\n"
+        "💫 لطفاً گیفت مورد نظر خود را انتخاب کنید:",
+        reply_markup=gifts_kb())
+
+
+@router.callback_query(F.data.startswith("gift:"))
+async def gift_pick(call: CallbackQuery, state: FSMContext):
+    idx = int(call.data.split(":")[1])
+    emoji, name, stars = GIFTS[idx]
+    unit = price("price_per_star")
+    await call.answer()
+    await state.set_data({"kind": "gift", "gift_idx": idx,
+                          "gift_name": f"{emoji} {name}",
+                          "gift_stars": stars, "gift_qty": 1})
+    await call.message.answer(
+        f"🎁 گیفت {emoji} {name}\n"
+        f"⭐️ ارزش: {stars} استارز\n"
+        f"💰 قیمت تقریبی هر عدد: {fmt(int(round(stars * unit)))} تومان\n"
+        "\n"
+        "🔢 تعداد را با دکمه‌های زیر مشخص کنید:",
+        reply_markup=gift_qty_kb(1))
+
+
+@router.callback_query(F.data.startswith("gqty:"))
+async def gift_qty_buttons(call: CallbackQuery, state: FSMContext):
+    action = call.data.split(":")[1]
+    data = await state.get_data()
+    qty = data.get("gift_qty", 1)
+    if action == "+":
+        qty = min(100, qty + 1)
+    elif action == "-":
+        qty = max(1, qty - 1)
+    elif action == "noop":
+        await call.answer(f"🔢 تعداد فعلی: {qty}")
+        return
+    elif action == "go":
+        await call.answer()
+        await state.set_state(Shop.recipient)
+        await call.message.answer(
+            RECIPIENT_TEXT
+            + "\n\n🎁 برای گیفت می‌توانید از دکمه‌های زیر، مخفی‌کردن از پروفایل"
+              " یا متن همراه (حداکثر ۱۲۸ کاراکتر، نوع «عادی» رایگان) را هم تنظیم کنید:",
+            reply_markup=gift_recipient_kb(call.from_user.first_name))
+        return
+    data["gift_qty"] = qty
+    await state.set_data(data)
+    await call.answer()
+    try:
+        await call.message.edit_reply_markup(reply_markup=gift_qty_kb(qty))
+    except TelegramBadRequest:
+        pass
+
+
+# Gift invoice extras: hide-from-profile toggle + comment (max 128 chars).
+@router.callback_query(F.data.startswith("giftx:"))
+async def gift_extras(call: CallbackQuery, state: FSMContext):
+    """Toggle 'hide gift' / set comment before the gift invoice is paid.
+
+    Kept as extra buttons attached on the recipient step for gifts; the
+    flags live in FSM data and are copied into the order's extra field.
+    """
+    data = await state.get_data()
+    if call.data == "giftx:hide":
+        data["gift_hide"] = not data.get("gift_hide", False)
+        await state.set_data(data)
+        await call.answer(
+            "🙈 گیفت از پروفایل گیرنده مخفی می‌شود." if data["gift_hide"]
+            else "👁 گیفت در پروفایل گیرنده نمایش داده می‌شود.")
+    elif call.data == "giftx:comment":
+        await call.answer()
+        await state.set_state(Shop.gift_comment)
+        await call.message.answer(
+            "✍️ متن همراه گیفت را ارسال کنید (حداکثر 128 کاراکتر):\n"
+            "📌 نوع «عادی» رایگان است.")
+
+
+@router.message(Shop.gift_comment, F.text)
+async def gift_comment_input(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if len(text) > 128:
+        await message.answer(
+            f"❌ متن همراه گیفت حداکثر 128 کاراکتر است! (الان: {len(text)})\n"
+            "دوباره ارسال کنید.")
+        return
+    data = await state.get_data()
+    data["gift_comment"] = text
+    data["extra"] = f"comment={text};hide={int(bool(data.get('gift_hide')))}"
+    await state.set_data(data)
+    await state.set_state(Shop.recipient)
+    await message.answer("✅ متن همراه گیفت ثبت شد.")
+    await message.answer(
+        RECIPIENT_TEXT,
+        reply_markup=gift_recipient_kb(message.from_user.first_name))
+
+
+# ---------------------------------------------------------------------------
+# Reactions (§10) & Boost (§11)
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "shop:reactions")
+async def reactions_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_data({"kind": "reaction"})
+    await state.set_state(Shop.reaction_qty)
+    await call.message.answer(REACTION_INTRO, reply_markup=back_kb())
+
+
+@router.message(Shop.reaction_qty, F.text)
+async def reaction_qty_input(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text.isdigit():
+        await message.answer("❌ لطفاً فقط عدد ارسال کنید.\n📌 مثال: 100")
+        return
+    qty = int(text)
+    if qty < 5:
+        await message.answer(
+            "❌ حداقل سفارش ری‌اکشن 5 عدد است!\n"
+            f"🔢 تعداد وارد شده: {qty}")
+        return
+    data = await state.get_data()
+    data["qty"] = qty
+    await state.set_data(data)
+    await state.set_state(Shop.reaction_link)
+    await message.answer(REACTION_LINK_TEXT)
+
+
+@router.message(Shop.reaction_link, F.text)
+async def reaction_link_input(message: Message, state: FSMContext):
+    link = (message.text or "").strip()
+    if "t.me/" not in link:
+        await message.answer(
+            "❌ لینک معتبر نیست!\n📌 مثال: https://t.me/channel/123")
+        return
+    data = await state.get_data()
+    data["recipient"] = link
+    data["extra"] = f"post={link}"
+    await state.set_data(data)
+    await after_recipient(message, state, link)
+
+
+@router.callback_query(F.data == "shop:boost")
+async def boost_click(call: CallbackQuery, state: FSMContext):
+    await call.answer(BOOST_DISABLED_TEXT, show_alert=True)
+
+
+# ---------------------------------------------------------------------------
+# Top-up (§12)
+# ---------------------------------------------------------------------------
+
+def topup_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("پــرداخـت با ارز دیـجـیــتال", "topup:crypto", style=STYLE_SUCCESS, emoji_key="crypto")],
+        [btn("پــرداخـت ریـالـی", "topup:rial", style=STYLE_SUCCESS)],
+        [btn("پــرداخـت درگـاهـی", "topup:gateway", style=STYLE_SUCCESS, emoji_key="wallet")],
+        [btn("بــرگـشـت", "nav:main")],
+    ])
+
+
+async def show_topup(message: Message, state: FSMContext):
+    user = ensure_user(message.from_user.id, message.from_user.full_name,
+                       message.from_user.username)
+    await message.answer(TOPUP_TEXT.format(balance=fmt(user["balance"])),
+                         reply_markup=topup_kb())
+
+
+@router.callback_query(F.data == "topup:rial")
+async def topup_rial(call: CallbackQuery, state: FSMContext):
+    user = get_user(call.from_user.id)
+    # Rial gateway button in the original shows a maintenance alert, and the
+    # rial flow itself requires a verified phone + approved bank card.
+    if not user["verified"] or user["card_status"] != "approved":
+        await call.answer()
+        await call.message.answer(VERIFICATION_REQUIRED_TEXT,
+                                  reply_markup=back_kb("nav:main"))
+        return
+    await call.answer(GATEWAY_MAINTENANCE_TEXT, show_alert=True)
+
+
+@router.callback_query(F.data == "topup:gateway")
+async def topup_gateway(call: CallbackQuery, state: FSMContext):
+    # In the original the gateway is under maintenance (alert popup).
+    await call.answer(GATEWAY_MAINTENANCE_TEXT, show_alert=True)
+
+
+@router.callback_query(F.data == "topup:crypto")
+async def topup_crypto_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(TopUp.crypto_amount)
+    await call.message.answer(
+        "🪙 افزایش موجودی با ارز دیجیتال\n"
+        "\n"
+        "✍️ مبلغ مورد نظر به تومان را ارسال کنید:\n"
+        "📌 مثال: 500000")
+
+
+@router.message(TopUp.crypto_amount, F.text)
+async def topup_crypto_amount(message: Message, state: FSMContext):
+    text = (message.text or "").strip().replace(",", "")
+    if not text.isdigit() or int(text) < 10000:
+        await message.answer(
+            "❌ مبلغ معتبر نیست! حداقل مبلغ شارژ 10,000 تومان است.\n"
+            "📌 مثال: 500000")
+        return
+    await state.update_data(topup_amount=int(text))
+    await state.set_state(TopUp.crypto_currency)
+    await message.answer(
+        f"💵 مبلغ شارژ: {fmt(int(text))} تومان\n"
+        "\n"
+        "🔻 ارز پرداختی را انتخاب کنید:",
+        reply_markup=ikb([
+            [btn("🔴 ترون (TRX)", "topupcur:trx", style=STYLE_PRIMARY),
+             btn("💎 تون‌کوین (TON)", "topupcur:ton", style=STYLE_PRIMARY)],
+            [btn("بــرگـشـت", "nav:main")],
+        ]))
+
+
+@router.callback_query(F.data.startswith("topupcur:"))
+async def topup_crypto_invoice(call: CallbackQuery, state: FSMContext):
+    cur = call.data.split(":")[1]
+    data = await state.get_data()
+    amount_toman = data.get("topup_amount", 0)
+    await state.clear()
+    if cur == "trx":
+        unit, symbol = price("trx_price"), "TRX"
+    else:
+        unit, symbol = price("ton_balance_price"), "TON"
+    crypto_amount = (amount_toman / unit) if unit else 0
+    address = get_setting("wallet_address")
+    memo = str(call.from_user.id)  # per-user memo, as in the original
+    tonkeeper_url = (
+        f"https://app.tonkeeper.com/transfer/{address}"
+        f"?amount={int(crypto_amount * 1e9)}&text={memo}") if symbol == "TON" else None
+    rows = [[btn("🔍 بررسی پرداخت", "topup:check", style=STYLE_SUCCESS)]]
+    if tonkeeper_url:
+        rows.append([btn("💎 پرداخت با Tonkeeper", url=tonkeeper_url,
+                         style=STYLE_PRIMARY)])
+    rows.append([btn("بــرگـشـت", "nav:main")])
+    await call.answer()
+    await call.message.answer(
+        "🧾 فاکتور شارژ کیف پول\n"
+        "\n"
+        f"💵 مبلغ: {fmt(amount_toman)} تومان\n"
+        f"🪙 معادل: {crypto_amount:.6f} {symbol}\n"
+        "\n"
+        f"👛 آدرس واریز:\n<code>{address}</code>\n"
+        f"🏷 ممو / کامنت (الزامی): <code>{memo}</code>\n"
+        "\n"
+        "⚠️ حتماً ممو را دقیق وارد کنید؛ بدون ممو شارژ قابل شناسایی نیست.\n"
+        "✅ بعد از واریز، دکمه «بررسی پرداخت» را بزنید.",
+        reply_markup=ikb(rows))
+
+
+@router.callback_query(F.data == "topup:check")
+async def topup_check(call: CallbackQuery, state: FSMContext):
+    # TODO(stub): query the chain / payment provider for the deposit here.
+    await call.answer(
+        "⏳ پرداختی با ممو شما یافت نشد!\n"
+        "اگر تازه واریز کرده‌اید، چند دقیقه صبر کنید و دوباره بررسی کنید.",
+        show_alert=True)
+
+
+# ---------------------------------------------------------------------------
+# Account (§13) + challenges (dice / bowling)
+# ---------------------------------------------------------------------------
+
+def account_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("احراز هویت شماره ✓", "acc:phone", style=STYLE_SUCCESS),
+         btn("مدیریت کارت 💳", "acc:card", style=STYLE_SUCCESS)],
+        [btn("چالش 🎁", "acc:challenges", style=STYLE_SUCCESS),
+         btn("سفارش های معلق من 📋", "acc:pending", style=STYLE_SUCCESS)],
+        [btn("سفارش های اخیر من", "acc:orders", style=STYLE_SUCCESS)],
+        [btn("بــرگـشـت", "nav:main")],
+    ])
+
+
+def profile_text(user) -> str:
+    name = user["name"] or "—"
+    username = f"@{user['username']}" if user["username"] else "—"
+    phone = user["phone"] or "تایید نشده ❌"
+    card = ("****" + user["card_number"][-4:]) if user["card_number"] else "ثبت نشده ❌"
+    level = referral_level_name(user["ref_count"])
+    return (
+        "👤 حساب کاربری شما\n"
+        "\n"
+        f"📛 نام: {name}\n"
+        f"🆔 آیدی عددی: <code>{user['id']}</code>\n"
+        f"🔗 یوزرنیم: {username}\n"
+        f"📱 شماره موبایل: {phone}\n"
+        f"🏅 سطح کاربری: برنز\n"
+        f"💳 کارت بانکی: {card}\n"
+        f"👥 سطح زیرمجموعه‌گیری: {level} ({user['ref_count']} نفر)\n"
+        f"⭐️ امتیاز: {fmt(user['points'])}\n"
+        "\n"
+        f"👛 موجودی اصلی: {fmt(user['balance'])} تومان\n"
+        f"🎁 موجودی تخفیف: {fmt(user['discount_balance'])} تومان\n"
+        f"💸 درآمد زیرمجموعه‌گیری: {fmt(user['ref_earnings'])} تومان"
+    )
+
+
+async def show_account(message: Message, state: FSMContext):
+    user = ensure_user(message.from_user.id, message.from_user.full_name,
+                       message.from_user.username)
+    await message.answer(profile_text(user), reply_markup=account_kb())
+
+
+@router.callback_query(F.data == "acc:phone")
+async def account_phone(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[kbtn("📱 ارسال شماره موبایل", request_contact=True,
+                        style=STYLE_SUCCESS)],
+                  [kbtn("❌ لغو")]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await call.message.answer(
+        "📱 برای تایید شماره، دکمه زیر را بزنید و شماره تلگرام خود را به "
+        "اشتراک بگذارید:", reply_markup=kb)
+
+
+@router.message(F.contact)
+async def contact_received(message: Message, state: FSMContext):
+    if message.contact.user_id != message.from_user.id:
+        await message.answer("❌ فقط شماره خودتان قابل قبول است!")
+        return
+    update_user(message.from_user.id, phone=message.contact.phone_number,
+                verified=1)
+    await state.clear()
+    await message.answer(
+        f"✅ شماره {message.contact.phone_number} با موفقیت تایید شد.",
+        reply_markup=main_reply_kb())
+
+
+@router.callback_query(F.data == "acc:card")
+async def account_card(call: CallbackQuery, state: FSMContext):
+    user = get_user(call.from_user.id)
+    await call.answer()
+    if user["card_number"]:
+        status_fa = {"pending": "⏳ در انتظار تایید پشتیبانی",
+                     "approved": "✅ تایید شده",
+                     "rejected": "❌ رد شده"}.get(user["card_status"], "—")
+        await call.message.answer(
+            "💳 کارت بانکی شما\n"
+            "\n"
+            f"🔢 شماره کارت: ****{user['card_number'][-4:]}\n"
+            f"📌 وضعیت: {status_fa}",
+            reply_markup=ikb([
+                [btn("✏️ تغییر کارت", "acc:card_add", style=STYLE_PRIMARY)],
+                [btn("بــرگـشـت", "nav:main")]]))
+    else:
+        await call.message.answer(
+            "💳 مدیریت کارت بانکی\n"
+            "\n"
+            "❌ هنوز کارت بانکی ثبت نکرده‌اید.\n"
+            "📌 برای پرداخت ریالی و برداشت درآمد، ثبت کارت به نام خودتان الزامی است.",
+            reply_markup=ikb([
+                [btn("➕ افزودن کارت", "acc:card_add", style=STYLE_SUCCESS)],
+                [btn("بــرگـشـت", "nav:main")]]))
+
+
+@router.callback_query(F.data == "acc:card_add")
+async def card_add_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(Account.card_number)
+    await call.message.answer(
+        "💳 شماره کارت ۱۶ رقمی خود را ارسال کنید:\n"
+        "📌 کارت باید به نام خودتان باشد.")
+
+
+@router.message(Account.card_number, F.text)
+async def card_number_input(message: Message, state: FSMContext):
+    num = (message.text or "").strip().replace(" ", "")
+    if not num.isdigit() or len(num) != 16:
+        await message.answer(
+            "❌ شماره کارت معتبر نیست! شماره کارت باید ۱۶ رقم باشد.\n"
+            "دوباره ارسال کنید یا /cancel را بزنید.")
+        return
+    await state.clear()
+    update_user(message.from_user.id, card_number=num, card_status="pending")
+    await message.answer(
+        "✅ کارت شما ثبت شد و در انتظار تایید پشتیبانی است.\n"
+        f"🔢 شماره کارت: ****{num[-4:]}\n"
+        "🎧 نتیجه بررسی از طریق همین ربات اطلاع‌رسانی می‌شود.",
+        reply_markup=main_reply_kb())
+
+
+async def _orders_list(call: CallbackQuery, statuses: tuple, empty_text: str):
+    with closing(db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE user_id=? AND status IN ({})"
+            " ORDER BY id DESC LIMIT 10".format(
+                ",".join("?" * len(statuses))),
+            (call.from_user.id, *statuses)).fetchall()
+    if not rows:
+        await call.message.answer(empty_text, reply_markup=back_kb("nav:main"))
+        return
+    lines = []
+    for r in rows:
+        lines.append(
+            f"📦 {r['title']}\n"
+            f"💵 {fmt(r['total'])} تومان | 🔎 <code>{r['tracking_code']}</code>"
+            f" | 📌 {r['status']}")
+    await call.message.answer("\n\n".join(lines), reply_markup=back_kb("nav:main"))
+
+
+@router.callback_query(F.data == "acc:orders")
+async def account_orders(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await _orders_list(call, ("delivered", "paid", "pending", "rejected"),
+                       "🧾 هنوز سفارشی ثبت نکرده‌اید.")
+
+
+@router.callback_query(F.data == "acc:pending")
+async def account_pending(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await _orders_list(call, ("pending", "paid"),
+                       "⏳ سفارش در انتظاری ندارید.")
+
+
+# --- Challenges -------------------------------------------------------------
+# Prize maps are approximate, documented from the exploration report:
+# dice roll 2 -> 1,000 Toman was observed; the exploration test account
+# gained 2,500 Toman of discount balance across the dice/bowling tests.
+DICE_PRIZES = {1: 0, 2: 1000, 3: 1500, 4: 2500, 5: 4000, 6: 7500}
+BOWLING_PRIZES = {1: 0, 2: 500, 3: 1000, 4: 1500, 5: 2500, 6: 5000}
+
+
+def challenges_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("🎲 چالش تاس", "ch:dice", style=STYLE_SUCCESS),
+         btn("🎳 چالش بولینگ", "ch:bowling", style=STYLE_SUCCESS)],
+        [btn("بــرگـشـت", "nav:main")],
+    ])
+
+
+@router.callback_query(F.data == "acc:challenges")
+async def challenges_menu(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await call.message.answer(
+        "🎲 چالش‌های روزانه استارزیفای 🎳\n"
+        "\n"
+        "🎯 هر روز در هر بازی یک شانس رایگان دارید!\n"
+        "🎁 جوایز به موجودی انتخابی شما اضافه می‌شود.\n"
+        "📌 نکته: اگر جایزه را روی «موجودی تخفیف» بگیرید، محدودیت کول‌داون "
+        "بین بازی‌ها برای شما اعمال نمی‌شود.\n"
+        "\n"
+        "🔻 بازی را انتخاب کنید:",
+        reply_markup=challenges_kb())
+
+
+@router.callback_query(F.data.startswith("ch:"))
+async def challenge_pick_game(call: CallbackQuery, state: FSMContext):
+    game = call.data.split(":")[1]
+    await call.answer()
+    await call.message.answer(
+        "🎁 جایزه به کدام موجودی اضافه شود؟",
+        reply_markup=ikb([
+            [btn("👛 موجودی اصلی", f"chbal:{game}:balance", style=STYLE_PRIMARY),
+             btn("🎁 موجودی تخفیف", f"chbal:{game}:discount_balance",
+                 style=STYLE_SUCCESS)],
+            [btn("بــرگـشـت", "acc:challenges")],
+        ]))
+
+
+@router.callback_query(F.data.startswith("chbal:"))
+async def challenge_play(call: CallbackQuery, state: FSMContext):
+    _, game, column = call.data.split(":")
+    user = get_user(call.from_user.id)
+    today = time.strftime("%Y-%m-%d")
+    last_field = "dice_last" if game == "dice" else "bowling_last"
+    # Daily per-game limit (stored on the user row).
+    if user[last_field] == today:
+        await call.answer(
+            "⏳ شانس امروز این بازی را استفاده کرده‌اید!\n"
+            "فردا دوباره تلاش کنید 🎲", show_alert=True)
+        return
+    update_user(call.from_user.id, **{last_field: today})
+    await call.answer()
+    emoji = "🎲" if game == "dice" else "🎳"
+    dice_msg = await call.message.answer_dice(emoji=emoji)
+    await asyncio.sleep(3.5)  # let the dice animation finish
+    value = dice_msg.dice.value
+    prizes = DICE_PRIZES if game == "dice" else BOWLING_PRIZES
+    prize = prizes.get(value, 0)
+    if prize > 0:
+        add_balance(call.from_user.id, prize, column)
+        dest = "موجودی اصلی" if column == "balance" else "موجودی تخفیف"
+        await call.message.answer(
+            f"🎉 تبریک! نتیجه: {value}\n"
+            f"🎁 {fmt(prize)} تومان به {dest} شما اضافه شد.")
+    else:
+        await call.message.answer(
+            f"😔 نتیجه: {value}\nاین بار جایزه‌ای نبردید؛ فردا دوباره شانس خود را امتحان کنید!")
+
+
+# ---------------------------------------------------------------------------
+# Referral (§14)
+# ---------------------------------------------------------------------------
+
+def ref_level_thresholds_text() -> str:
+    return (
+        "👥 زیرمجموعه‌گیری و کسب درآمد\n"
+        "\n"
+        "💸 از هر خرید زیرمجموعه‌های شما، کمیسیون دائمی دریافت می‌کنید:\n"
+        "🥉 سطح برنزی (۰ تا ۹ زیرمجموعه): ۵٪\n"
+        "🥈 سطح نقره‌ای (۱۰ تا ۲۹ زیرمجموعه): ۶٪\n"
+        "🥇 سطح طلایی (۳۰ زیرمجموعه به بالا): ۸٪\n"
+        "\n"
+        "⭐️ با امتیازهای خود می‌توانید کد تخفیف اختصاصی بسازید (۳۰ امتیاز).\n"
+        "💰 حداقل برداشت درآمد: 100,000 تومان"
+    )
+
+
+def referral_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("آمار تفصیلی 📊", "ref:stats", style=STYLE_PRIMARY),
+         btn("دریافت جایزه رفرالها 🎁", "ref:withdraw", style=STYLE_PRIMARY)],
+        [btn("ساخت کد تخفیف 🎫", "ref:create_code", style=STYLE_PRIMARY),
+         btn("لیست کد تخفیفهای من 📋", "ref:my_codes", style=STYLE_PRIMARY)],
+        [btn("ساخت بنر رفرال 🖼️", "ref:banner", style=STYLE_PRIMARY)],
+        [btn("بــرگـشـت", "nav:main")],
+    ])
+
+
+async def show_referral(message: Message, state: FSMContext):
+    user = ensure_user(message.from_user.id, message.from_user.full_name,
+                       message.from_user.username)
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{user['id']}"
+    await message.answer(
+        ref_level_thresholds_text()
+        + f"\n\n🔗 لینک دعوت اختصاصی شما:\n{link}",
+        reply_markup=referral_kb())
+
+
+@router.callback_query(F.data == "ref:stats")
+async def referral_stats(call: CallbackQuery, state: FSMContext):
+    user = get_user(call.from_user.id)
+    await call.answer()
+    await call.message.answer(
+        "📊 آمار زیرمجموعه‌گیری شما\n"
+        "\n"
+        f"👥 تعداد زیرمجموعه‌ها: {user['ref_count']} نفر\n"
+        f"🏅 سطح فعلی: {referral_level_name(user['ref_count'])} "
+        f"({referral_percent(user['ref_count'])}٪)\n"
+        f"💸 درآمد قابل برداشت: {fmt(user['ref_earnings'])} تومان\n"
+        f"💰 مجموع درآمد کسب‌شده: {fmt(user['total_ref_earned'])} تومان\n"
+        f"⭐️ امتیاز: {fmt(user['points'])}",
+        reply_markup=back_kb("nav:main"))
+
+
+@router.callback_query(F.data == "ref:banner")
+async def referral_banner(call: CallbackQuery, state: FSMContext):
+    user = get_user(call.from_user.id)
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{user['id']}"
+    await call.answer()
+    # TODO(stub): render a real image banner here; text banner for now.
+    await call.message.answer(
+        "🖼 بنر دعوت شما\n"
+        "━━━━━━━━━━━━━━━\n"
+        "🌟 استارزیفای 🌟\n"
+        "⭐️ خرید آنی استارز و پرمیوم تلگرام\n"
+        "🎁 همین حالا عضو شو و جایزه بگیر!\n"
+        f"🔗 {link}\n"
+        "━━━━━━━━━━━━━━━\n"
+        "📌 این متن را کپی و برای دوستانتان ارسال کنید.")
+
+
+@router.callback_query(F.data == "ref:withdraw")
+async def referral_withdraw(call: CallbackQuery, state: FSMContext):
+    user = get_user(call.from_user.id)
+    if user["ref_earnings"] < 100000:
+        await call.answer(
+            "❌ حداقل مبلغ برداشت 100,000 تومان است!\n"
+            f"💸 درآمد فعلی شما: {fmt(user['ref_earnings'])} تومان",
+            show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(Referral.withdraw_amount)
+    await call.message.answer(
+        f"💰 برداشت درآمد\n\n💸 موجودی قابل برداشت: {fmt(user['ref_earnings'])} تومان\n"
+        "✍️ مبلغ برداشت را به تومان ارسال کنید:")
+
+
+@router.message(Referral.withdraw_amount, F.text)
+async def withdraw_amount_input(message: Message, state: FSMContext):
+    text = (message.text or "").strip().replace(",", "")
+    user = get_user(message.from_user.id)
+    if not text.isdigit():
+        await message.answer("❌ مبلغ را به عدد ارسال کنید.")
+        return
+    amount = int(text)
+    if amount < 100000:
+        await message.answer("❌ حداقل مبلغ برداشت 100,000 تومان است!")
+        return
+    if amount > user["ref_earnings"]:
+        await message.answer(insufficient_text(amount, user["ref_earnings"]))
+        return
+    await state.clear()
+    add_balance(message.from_user.id, -amount, "ref_earnings")
+    # TODO(stub): real payout to the user's registered card goes here.
+    for admin_id in ADMIN_IDS:
+        try:
+            await message.bot.send_message(
+                admin_id,
+                "💸 درخواست برداشت درآمد\n"
+                f"👤 کاربر: {message.from_user.id}\n"
+                f"💰 مبلغ: {fmt(amount)} تومان")
+        except Exception:
+            pass
+    await message.answer(
+        "✅ درخواست برداشت شما ثبت شد.\n"
+        f"💰 مبلغ: {fmt(amount)} تومان\n"
+        "🎧 مبلغ پس از بررسی پشتیبانی به کارت ثبت‌شده شما واریز می‌شود.",
+        reply_markup=main_reply_kb())
+
+
+@router.callback_query(F.data == "ref:create_code")
+async def referral_create_code(call: CallbackQuery, state: FSMContext):
+    user = get_user(call.from_user.id)
+    if user["points"] < 30:
+        await call.answer(
+            "❌ برای ساخت کد تخفیف به 30 امتیاز نیاز دارید!\n"
+            f"⭐️ امتیاز فعلی شما: {fmt(user['points'])}",
+            show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(Referral.code_name)
+    await call.message.answer(
+        "🎟 ساخت کد تخفیف اختصاصی\n"
+        "\n"
+        "✍️ نام کد را ارسال کنید (انگلیسی، بدون فاصله):\n"
+        "📌 مثال: MyCode20")
+
+
+@router.message(Referral.code_name, F.text)
+async def ref_code_name(message: Message, state: FSMContext):
+    code = (message.text or "").strip()
+    if len(code) < 4 or " " in code:
+        await message.answer("❌ نام کد معتبر نیست! حداقل ۴ کاراکتر و بدون فاصله.")
+        return
+    with closing(db()) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM discount_codes WHERE code=?", (code,)).fetchone()
+    if exists:
+        await message.answer("❌ این کد قبلاً ثبت شده است؛ نام دیگری انتخاب کنید.")
+        return
+    await state.update_data(new_code=code)
+    await state.set_state(Referral.code_percent)
+    await message.answer("🎟 درصد تخفیف را ارسال کنید (۵ تا ۵۰):")
+
+
+@router.message(Referral.code_percent, F.text)
+async def ref_code_percent(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text.isdigit() or not (5 <= int(text) <= 50):
+        await message.answer("❌ درصد باید عددی بین ۵ تا ۵۰ باشد.")
+        return
+    data = await state.get_data()
+    await state.clear()
+    code, percent = data["new_code"], int(text)
+    with closing(db()) as conn:
+        conn.execute(
+            "INSERT INTO discount_codes(code,percent,active,owner_id)"
+            " VALUES(?,?,1,?)", (code, percent, message.from_user.id))
+        conn.execute(
+            "INSERT INTO user_discount_codes(user_id,code,percent,created_at)"
+            " VALUES(?,?,?,?)",
+            (message.from_user.id, code, percent, int(time.time())))
+        conn.commit()
+    add_balance(message.from_user.id, -30, "points")
+    await message.answer(
+        f"✅ کد تخفیف «{code}» با {percent}٪ تخفیف ساخته شد!\n"
+        "⭐️ ۳۰ امتیاز از حساب شما کسر شد.",
+        reply_markup=main_reply_kb())
+
+
+@router.callback_query(F.data == "ref:my_codes")
+async def referral_my_codes(call: CallbackQuery, state: FSMContext):
+    with closing(db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM user_discount_codes WHERE user_id=? ORDER BY id DESC",
+            (call.from_user.id,)).fetchall()
+    await call.answer()
+    if not rows:
+        await call.message.answer(
+            "🎟 هنوز کد تخفیفی نساخته‌اید.\n"
+            "⭐️ با ۳۰ امتیاز می‌توانید از بخش زیرمجموعه‌گیری کد اختصاصی بسازید.",
+            reply_markup=back_kb("nav:main"))
+        return
+    lines = ["🎟 کدهای تخفیف شما:\n"]
+    for r in rows:
+        lines.append(f"🔹 <code>{r['code']}</code> — {r['percent']}٪ تخفیف")
+    await call.message.answer("\n".join(lines), reply_markup=back_kb("nav:main"))
+
+
+# ---------------------------------------------------------------------------
+# Admin panel (/admin)
+# ---------------------------------------------------------------------------
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def admin_kb() -> InlineKeyboardMarkup:
+    return ikb([
+        [btn("📊 آمار کلی", "adm:stats", style=STYLE_PRIMARY),
+         btn("🧾 سفارش‌های در انتظار", "adm:pending", style=STYLE_PRIMARY)],
+        [btn("⚙️ تنظیمات قیمت‌ها", "adm:settings", style=STYLE_PRIMARY),
+         btn("🎟 کدهای تخفیف", "adm:codes", style=STYLE_PRIMARY)],
+        [btn("👥 کاربران", "adm:users", style=STYLE_PRIMARY),
+         btn("💰 تنظیم موجودی کاربر", "adm:adjust", style=STYLE_PRIMARY)],
+        [btn("📣 ارسال همگانی", "adm:broadcast", style=STYLE_SUCCESS)],
+        [btn("🔙 خروج", "nav:main")],
+    ])
+
+
+@router.message(Command("admin"))
+async def cmd_admin(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer("👑 پنل مدیریت استارزیفای", reply_markup=admin_kb())
+
+
+@router.callback_query(F.data == "adm:stats")
+async def admin_stats(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    with closing(db()) as conn:
+        users = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+        orders = conn.execute("SELECT COUNT(*) c FROM orders").fetchone()["c"]
+        pending = conn.execute(
+            "SELECT COUNT(*) c FROM orders WHERE status='pending'"
+        ).fetchone()["c"]
+        delivered = conn.execute(
+            "SELECT COUNT(*) c FROM orders WHERE status='delivered'"
+        ).fetchone()["c"]
+        revenue = conn.execute(
+            "SELECT COALESCE(SUM(total),0) s FROM orders"
+            " WHERE status='delivered'").fetchone()["s"]
+    await call.answer()
+    await call.message.answer(
+        "📊 آمار کلی ربات\n"
+        "\n"
+        f"👥 کاربران: {fmt(users)}\n"
+        f"🧾 کل سفارش‌ها: {fmt(orders)}\n"
+        f"⏳ در انتظار: {fmt(pending)}\n"
+        f"🎉 تحویل‌شده: {fmt(delivered)}\n"
+        f"💰 درآمد (تحویل‌شده): {fmt(revenue)} تومان",
+        reply_markup=admin_kb())
+
+
+@router.callback_query(F.data == "adm:pending")
+async def admin_pending(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    with closing(db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE status IN ('pending','paid')"
+            " ORDER BY id DESC LIMIT 10").fetchall()
+    await call.answer()
+    if not rows:
+        await call.message.answer("⏳ سفارش در انتظاری وجود ندارد.",
+                                  reply_markup=admin_kb())
+        return
+    for r in rows:
+        await call.message.answer(
+            f"🧾 سفارش <code>{r['tracking_code']}</code>\n"
+            f"📦 {r['title']}\n"
+            f"👤 کاربر: {r['user_id']} | 👤 گیرنده: {r['recipient']}\n"
+            f"💵 {fmt(r['total'])} تومان | 📌 {r['status']}",
+            reply_markup=ikb([[
+                btn("✅ تایید و تحویل", f"admok:{r['tracking_code']}",
+                    style=STYLE_SUCCESS),
+                btn("❌ رد و بازگشت وجه", f"admno:{r['tracking_code']}",
+                    style=STYLE_DANGER),
+            ]]))
+
+
+@router.callback_query(F.data.startswith("admok:"))
+async def admin_approve(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    code = call.data.split(":", 1)[1]
+    await call.answer("✅ سفارش تایید و تحویل شد.")
+    await deliver_order(call.bot, code)
+    with closing(db()) as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE tracking_code=?", (code,)).fetchone()
+    if order is not None:
+        try:
+            await call.bot.send_message(
+                order["user_id"],
+                "🎉 سفارش شما تحویل داده شد!\n"
+                f"🔎 کد رهگیری: <code>{code}</code>\n"
+                f"📦 {order['title']}")
+        except Exception:
+            pass
+    try:
+        await call.message.edit_text(call.message.text + "\n\n✅ تحویل شد.")
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data.startswith("admno:"))
+async def admin_reject(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    code = call.data.split(":", 1)[1]
+    with closing(db()) as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE tracking_code=?", (code,)).fetchone()
+    if order is None or order["status"] in ("rejected", "refunded"):
+        await call.answer("❌ سفارش یافت نشد یا قبلاً بسته شده است.",
+                          show_alert=True)
+        return
+    set_order_status(code, "refunded")
+    add_balance(order["user_id"], int(order["total"]), "balance")
+    await call.answer("↩️ سفارش رد و مبلغ به کیف پول کاربر برگشت.")
+    try:
+        await call.bot.send_message(
+            order["user_id"],
+            "❌ سفارش شما رد شد و مبلغ به کیف پولتان بازگشت.\n"
+            f"🔎 کد رهگیری: <code>{code}</code>\n"
+            f"💵 مبلغ بازگشتی: {fmt(order['total'])} تومان")
+    except Exception:
+        pass
+
+
+SETTING_LABELS = [
+    ("price_per_star", "⭐️ قیمت هر استارز (تومان)"),
+    ("premium_3", "💎 پرمیوم ۳ ماهه"),
+    ("premium_6", "💎 پرمیوم ۶ ماهه"),
+    ("premium_12", "💎 پرمیوم ۱۲ ماهه"),
+    ("ton_wallet_activation", "💎 فعال‌سازی کیف پول تون (ثابت)"),
+    ("ton_personal_price", "💎 تون — کیف پول شخصی (هر واحد)"),
+    ("ton_balance_price", "💎 تون — موجودی تون (هر واحد)"),
+    ("trx_price", "🔴 ترون (هر واحد)"),
+    ("dogs_price", "🐶 داگز (هر واحد)"),
+    ("usdt_price", "💵 تتر (هر واحد)"),
+    ("wallet_address", "👛 آدرس کیف پول شارژ"),
+    ("wallet_memo", "🏷 ممو پیش‌فرض"),
+    ("required_channels", "📢 کانال‌های عضویت اجباری (با کاما)"),
+    ("gate_enabled", "🔒 عضویت اجباری (1=فعال، 0=غیرفعال)"),
+]
+
+
+@router.callback_query(F.data == "adm:settings")
+async def admin_settings(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await call.answer()
+    rows = [[btn(f"{label}: {get_setting(key)}", f"admset:{key}",
+                 style=STYLE_PRIMARY)] for key, label in SETTING_LABELS]
+    rows.append([btn("بــرگـشـت", "adm:home")])
+    await call.message.answer("⚙️ تنظیمات — برای ویرایش روی هر مورد بزنید:",
+                              reply_markup=ikb(rows))
+
+
+@router.callback_query(F.data == "adm:home")
+async def admin_home(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await call.answer()
+    await call.message.answer("👑 پنل مدیریت استارزیفای", reply_markup=admin_kb())
+
+
+@router.callback_query(F.data.startswith("admset:"))
+async def admin_setting_pick(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    key = call.data.split(":", 1)[1]
+    label = dict(SETTING_LABELS).get(key, key)
+    await call.answer()
+    await state.set_state(Admin.setting_value)
+    await state.update_data(setting_key=key)
+    await call.message.answer(
+        f"⚙️ ویرایش «{label}»\nمقدار فعلی: <code>{get_setting(key)}</code>\n"
+        "✍️ مقدار جدید را ارسال کنید:")
+
+
+@router.message(Admin.setting_value, F.text)
+async def admin_setting_value(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    data = await state.get_data()
+    await state.clear()
+    set_setting(data["setting_key"], (message.text or "").strip())
+    await message.answer(
+        f"✅ تنظیم «{data['setting_key']}» به‌روزرسانی شد: "
+        f"<code>{(message.text or '').strip()}</code>",
+        reply_markup=admin_kb())
+
+
+@router.callback_query(F.data == "adm:codes")
+async def admin_codes(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    with closing(db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM discount_codes ORDER BY code").fetchall()
+    await call.answer()
+    lines = ["🎟 کدهای تخفیف:\n"]
+    kb_rows = []
+    for r in rows:
+        lines.append(
+            f"🔹 <code>{r['code']}</code> — {r['percent']}٪ "
+            f"({'فعال' if r['active'] else 'غیرفعال'})")
+        kb_rows.append([btn(f"🗑 حذف {r['code']}", f"admdel:{r['code']}",
+                            style=STYLE_DANGER)])
+    kb_rows.append([btn("➕ افزودن کد", "adm:addcode", style=STYLE_SUCCESS)])
+    kb_rows.append([btn("بــرگـشـت", "adm:home")])
+    await call.message.answer("\n".join(lines), reply_markup=ikb(kb_rows))
+
+
+@router.callback_query(F.data.startswith("admdel:"))
+async def admin_code_delete(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    code = call.data.split(":", 1)[1]
+    with closing(db()) as conn:
+        conn.execute("DELETE FROM discount_codes WHERE code=?", (code,))
+        conn.commit()
+    await call.answer(f"🗑 کد «{code}» حذف شد.")
+
+
+@router.callback_query(F.data == "adm:addcode")
+async def admin_code_add(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await call.answer()
+    await state.set_state(Admin.discount_add)
+    await call.message.answer(
+        "🎟 افزودن کد تخفیف\n✍️ به صورت «کد:درصد» ارسال کنید.\n📌 مثال: Sale20:20")
+
+
+@router.message(Admin.discount_add, F.text)
+async def admin_code_add_input(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    raw = (message.text or "").strip()
+    if ":" not in raw:
+        await message.answer("❌ فرمت اشتباه است. مثال: Sale20:20")
+        return
+    code, _, pct = raw.partition(":")
+    if not pct.strip().isdigit():
+        await message.answer("❌ درصد باید عدد باشد. مثال: Sale20:20")
+        return
+    await state.clear()
+    with closing(db()) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO discount_codes(code,percent,active,owner_id)"
+            " VALUES(?,?,1,0)", (code.strip(), int(pct)))
+        conn.commit()
+    await message.answer(f"✅ کد «{code.strip()}» با {pct.strip()}٪ تخفیف ثبت شد.",
+                         reply_markup=admin_kb())
+
+
+@router.callback_query(F.data == "adm:users")
+async def admin_users(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    with closing(db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM users ORDER BY id DESC LIMIT 15").fetchall()
+    await call.answer()
+    lines = ["👥 آخرین کاربران:\n"]
+    for r in rows:
+        uname = f"@{r['username']}" if r["username"] else "—"
+        lines.append(
+            f"🔹 <code>{r['id']}</code> {r['name']} ({uname})\n"
+            f"    👛 {fmt(r['balance'])} | 🎁 {fmt(r['discount_balance'])}"
+            f" | 👥 {r['ref_count']} زیرمجموعه")
+    await call.message.answer("\n".join(lines), reply_markup=admin_kb())
+
+
+@router.callback_query(F.data == "adm:adjust")
+async def admin_adjust_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await call.answer()
+    await state.set_state(Admin.user_adjust_id)
+    await call.message.answer(
+        "💰 تنظیم موجودی\n✍️ آیدی عددی کاربر را ارسال کنید:")
+
+
+@router.message(Admin.user_adjust_id, F.text)
+async def admin_adjust_id(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if not text.lstrip("-").isdigit() or get_user(int(text)) is None:
+        await message.answer("❌ کاربر یافت نشد؛ آیدی عددی معتبر ارسال کنید.")
+        return
+    await state.update_data(adjust_uid=int(text))
+    await state.set_state(Admin.user_adjust_amount)
+    await message.answer(
+        "✍️ مبلغ را ارسال کنید (مثبت = افزایش، منفی = کاهش).\n📌 مثال: 50000 یا -20000")
+
+
+@router.message(Admin.user_adjust_amount, F.text)
+async def admin_adjust_amount(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip().replace(",", "")
+    if not text.lstrip("-").isdigit():
+        await message.answer("❌ مبلغ معتبر نیست.")
+        return
+    data = await state.get_data()
+    await state.clear()
+    add_balance(data["adjust_uid"], int(text), "balance")
+    user = get_user(data["adjust_uid"])
+    await message.answer(
+        f"✅ موجودی کاربر {data['adjust_uid']} به‌روزرسانی شد.\n"
+        f"👛 موجودی جدید: {fmt(user['balance'])} تومان",
+        reply_markup=admin_kb())
+
+
+@router.callback_query(F.data == "adm:broadcast")
+async def admin_broadcast_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await call.answer()
+    await state.set_state(Admin.broadcast_text)
+    await call.message.answer("📣 متن پیام همگانی را ارسال کنید:")
+
+
+@router.message(Admin.broadcast_text, F.text)
+async def admin_broadcast_text(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.update_data(broadcast=message.text)
+    await state.set_state(Admin.broadcast_confirm)
+    await message.answer(
+        "📣 پیش‌نمایش پیام همگانی:\n\n" + message.text,
+        reply_markup=ikb([[
+            btn("✅ ارسال به همه", "adm:send", style=STYLE_SUCCESS),
+            btn("❌ لغو", "adm:home", style=STYLE_DANGER)]]))
+
+
+@router.callback_query(F.data == "adm:send")
+async def admin_broadcast_send(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    data = await state.get_data()
+    text = data.get("broadcast", "")
+    await state.clear()
+    with closing(db()) as conn:
+        ids = [r["id"] for r in conn.execute("SELECT id FROM users").fetchall()]
+    ok = fail = 0
+    for uid in ids:
+        try:
+            await call.bot.send_message(uid, text)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await call.answer()
+    await call.message.answer(
+        f"📣 ارسال همگانی تمام شد.\n✅ موفق: {ok}\n❌ ناموفق: {fail}",
+        reply_markup=admin_kb())
+
+
+# ---------------------------------------------------------------------------
+# Fallback: unknown text while idle
+# ---------------------------------------------------------------------------
+
+@router.message(StateFilter(None), F.text)
+async def fallback_text(message: Message, state: FSMContext):
+    if not await require_member(message, state):
+        return
+    ensure_user(message.from_user.id, message.from_user.full_name,
+                message.from_user.username)
+    await message.answer(
+        "🤔 این گزینه را پیدا نکردم!\nاز منوی زیر یکی را انتخاب کنید 👇",
+        reply_markup=main_reply_kb())
+
+
+# ---------------------------------------------------------------------------
+# Render Keep-Alive Web Server + 5-Minute Anti-Sleep Signal
+# ---------------------------------------------------------------------------
+
+async def _start_render_web_and_pinger() -> None:
+    from aiohttp import web, ClientSession, ClientTimeout
+
+    async def _health_handler(request: web.Request) -> web.Response:
+        return web.json_response({
+            "status": "ok",
+            "bot": BOT_USERNAME or "starzify",
+            "timestamp": int(time.time()),
+        })
+
+    app = web.Application()
+    app.router.add_get("/", _health_handler)
+    app.router.add_get("/health", _health_handler)
+
+    port = int(os.environ.get("PORT", "10000"))
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info("Render HTTP keep-alive server listening on 0.0.0.0:%s", port)
+
+    async def _ping_loop() -> None:
+        await asyncio.sleep(15)
+        timeout = ClientTimeout(total=20)
+        async with ClientSession(timeout=timeout) as session:
+            while True:
+                base_url = (
+                    os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+                    or f"http://127.0.0.1:{port}"
+                )
+                target = f"{base_url.rstrip('/')}/health?t={int(time.time())}"
+                try:
+                    async with session.get(
+                        target,
+                        headers={
+                            "User-Agent": "Render-KeepAlive-5Min/1.0",
+                            "Cache-Control": "no-cache",
+                        },
+                    ) as resp:
+                        log.info("Render 5-min keep-alive signal -> %s (%s)", target, resp.status)
+                except Exception as exc:
+                    log.warning("Render keep-alive ping warning: %s", exc)
+                await asyncio.sleep(300)
+
+    asyncio.create_task(_ping_loop())
+
+
+# ---------------------------------------------------------------------------
+# main()
+# ---------------------------------------------------------------------------
+
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN is not set — copy .env.example to .env "
+                         "and put your bot token there.")
+    init_db()
+    await _start_render_web_and_pinger()
+    from aiogram.client.default import DefaultBotProperties
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    global BOT_USERNAME
+    me = await bot.get_me()
+    BOT_USERNAME = me.username or "Starzify_Bot"
+    dp = Dispatcher()
+    dp.include_router(router)
+    log.info("Starting replica as @%s (admins: %s)", BOT_USERNAME, ADMIN_IDS)
+    await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
