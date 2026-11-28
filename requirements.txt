@@ -1,2 +1,4 @@
 aiogram>=3.13
 aiohttp>=3.9
+tonutils>=0.4.0
+pytoniq-core>=0.1.36
